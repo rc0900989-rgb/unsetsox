@@ -1,0 +1,29 @@
+[build-system]
+requires = ["maturin>=1.7,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "unsetsox"
+version = "0.2.0"
+description = "Pure-Rust, zero-C-dependency audio processing engine for Python (SoX rewrite with EBU R128 loudnorm, RFC 9639 FLAC, and spectrogram PNG)"
+requires-python = ">=3.8"
+license = { text = "MIT" }
+authors = [
+    { name = "Quillon Holden (UnsetLab)" }
+]
+keywords = ["audio", "dsp", "sox", "flac", "loudnorm", "ebur128", "rust"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Rust",
+    "Programming Language :: Python :: Implementation :: CPython",
+    "Topic :: Multimedia :: Sound/Audio",
+]
+
+[project.urls]
+Homepage = "https://github.com/rc0900989-rgb/unsetsox"
+Repository = "https://github.com/rc0900989-rgb/unsetsox"
+
+[tool.maturin]
+features = ["pyo3/extension-module"]

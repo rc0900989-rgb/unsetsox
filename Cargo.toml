@@ -5,3 +5,4 @@ members = [
     "crates/unsetsox-cli",
     "crates/unsetsox-oracle",
 ]
+exclude = ["crates/unsetsox-py"]

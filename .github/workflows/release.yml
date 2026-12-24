@@ -144,3 +144,55 @@ jobs:
               --title "unsetsox ${TAG}" \
               --generate-notes
           fi
+
+  publish-crates:
+    name: Publish to crates.io
+    needs: publish
+    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/v')
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Publish unsetsox-core and unsetsox
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: |
+          set -euo pipefail
+          cargo publish -p unsetsox-core --locked
+          sleep 15
+          if ! cargo publish -p unsetsox --locked; then
+            echo "Retrying unsetsox publish after index propagation..."
+            sleep 30
+            cargo publish -p unsetsox --locked
+          fi
+
+  publish-pypi:
+    name: Publish to PyPI
+    needs: publish
+    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/v')
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check for crates/unsetsox-py
+        id: check
+        run: |
+          if [ -f crates/unsetsox-py/Cargo.toml ]; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+            echo "crates/unsetsox-py not present yet; skipping PyPI publish."
+          fi
+
+      - name: Build and publish Python package via maturin
+        if: steps.check.outputs.present == 'true'
+        uses: PyO3/maturin-action@v1
+        env:
+          MATURIN_PYPI_TOKEN: ${{ secrets.PYPI_API_TOKEN }}
+        with:
+          command: publish
+          args: --manifest-path crates/unsetsox-py/Cargo.toml --no-sdist --skip-existing
+          manylinux: auto
