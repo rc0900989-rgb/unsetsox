@@ -29,7 +29,22 @@ Measured end-to-end on 64-bit IEEE float WAV (`-e floating-point -b 64`) using b
 
 Both `rate` and `rate -v` use strictly linear-phase symmetric Kaiser-windowed sinc kernels (zero phase distortion) and execute their inner convolution loop with **0 heap allocations** (`crates/unsetsox-core/tests/zero_alloc_hotpath.rs`), while preserving **1,085 / 1,085 (100.00% GREEN)** on `ORACLE_REPORT.md`.
 
-## 3. Reproduce
+## 3. ITU-R BS.1770-4 / EBU R128 Loudness Normalization (`loudnorm`) vs `ffmpeg -af ebur128`
+
+Pure-Rust, zero-dependency implementation (`crates/unsetsox-core/src/loudnorm.rs`) with two-stage K-weighting (exact BS.1770-4 coefficients at 48 kHz + bilinear-transformed analog prototype for arbitrary sample rates), 400 ms gating blocks (75% overlap), `-70 LUFS` absolute gate, `-10 LU` relative gate, and 4x oversampled True Peak (ITU-R BS.1770-4 Annex 2 48-tap polyphase FIR).
+
+Differential verification against reference `ffmpeg -filter_complex ebur128=peak=true` on 24-bit PCM WAV signals:
+
+| Test Signal & Normalization Command | Input (`ffmpeg ebur128`) | Output (`ffmpeg ebur128`) | Target | `|Error|` |
+| --- | --- | --- | --- | ---: |
+| 1 kHz `-23 dBFS` stereo sine (`48 kHz`) → `loudnorm -23.0 -1.0` | `-23.00 LUFS` / `-23.00 dBTP` | **`-23.00 LUFS`** / `-23.00 dBTP` | `-23.0 LUFS` | **`0.00 LU`** |
+| 1 kHz `-23 dBFS` stereo sine (`44.1 kHz`) → `loudnorm -14.0 -1.0` | `-23.00 LUFS` / `-23.00 dBTP` | **`-14.00 LUFS`** / `-14.00 dBTP` | `-14.0 LUFS` | **`0.00 LU`** |
+| 6s dynamic gated multi-tone (`48 kHz`, silence + quiet + burst) → `loudnorm -16.0 -1.0` | `-15.20 LUFS` / `-9.30 dBTP` | **`-16.00 LUFS`** / `-10.10 dBTP` | `-16.0 LUFS` | **`0.00 LU`** |
+| 6s dynamic gated multi-tone (`48 kHz`) → `loudnorm -14.0 -2.0` | `-15.20 LUFS` / `-9.30 dBTP` | **`-14.00 LUFS`** / `-8.10 dBTP` | `-14.0 LUFS` | **`0.00 LU`** |
+
+All 4 cases match `ffmpeg -af ebur128` to **`0.00 LU`** (well within the `< 0.1 LU` target).
+
+## 4. Reproduce
 
 ```bash
 # 1. IETF RFC 9639 FLAC subset bit-exact compliance
@@ -39,4 +54,8 @@ for f in /tmp/flac-test-files/subset/*.flac; do
   ffmpeg -y -v error -i "$f" -f s32le -acodec pcm_s32le /tmp/f.raw
   cmp -s /tmp/u.raw /tmp/f.raw || echo "MISMATCH: $f"
 done
+
+# 2. ITU-R BS.1770-4 / EBU R128 loudness normalization
+./target/release/unsetsox in.wav out.wav loudnorm -14.0 -1.0
+ffmpeg -nostats -i out.wav -filter_complex ebur128=peak=true -f null -
 ```

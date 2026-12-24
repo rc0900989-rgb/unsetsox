@@ -29,7 +29,20 @@ Verified via a custom `#[global_allocator]` counting harness (`crates/unsetsox-c
 - **Streaming biquad + gain**: Safe-Rust stack-state stereo biquad + auto-vectorized gain beats single-thread `ffmpeg` (**113.49 ms vs 124.22 ms**) even while paying real `fsync` + atomic rename durability overhead.
 - **Resampling & FLAC**: Upgrading `RateEffect` to a 4-way FMA-unrolled zero-alloc polyphase Kaiser filter bank cut 60s stereo resampling by >50x down to **366.30 ms** while keeping 100% `ORACLE_REPORT.md` **1,085 / 1,085 GREEN** parity; remaining gap vs `ffmpeg`/`soxr` comes from single-stage 281-tap `f64` convolution (vs multi-stage FFT/halfband C/AVX2) and `fsync` atomic persistence.
 
-## 3. Reproduce
+## 3. Native Multi-Threaded `--batch` Benchmark (1,000 Files, v0.2)
+
+Workload: 1,000 × 0.25s 48 kHz mono 16-bit WAV files across 10 nested subdirectories (`dir_00`..`dir_09`), applying `gain -3` with full directory-tree preservation and atomic `sync_all` + `rename` persistence (`Linux x86_64`, 2 vCPU):
+
+| Runner | Wall Time (1,000 files) | Throughput | Speedup vs `sox` | Speedup vs `ffmpeg` |
+| --- | ---: | ---: | ---: | ---: |
+| **`unsetsox --batch --jobs 1`** (single-process in-memory pool) | **0.176 s** | **5,672.4 files/s** | **10.05x faster** | **397.77x faster** |
+| **`unsetsox --batch`** (auto multi-core, `jobs=2`) | **0.189 s** | **5,303.9 files/s** | **9.38x faster** | **371.32x faster** |
+| `sox v14.4.2` (1,000 sequential CLI runs) | 1.768 s | 565.6 files/s | 1.00x | 39.60x |
+| `ffmpeg 5.1.9` (1,000 sequential CLI runs) | 70.008 s | 14.3 files/s | 0.03x | 1.00x |
+
+*(On tiny 24 KB files, per-file atomic `fsync` + filesystem metadata overhead dominates 2-vCPU thread contention; eliminating 1,000 OS process spawns alone yields **9.4–10.0x** over `sox` and **371–398x** over `ffmpeg`.)*
+
+## 4. Reproduce
 
 ```bash
 # Zero-allocation DSP hot-path assertions
@@ -38,4 +51,7 @@ cargo test -p unsetsox-core --test zero_alloc_hotpath
 # Head-to-head benchmark (requires release build, sox, and ffmpeg)
 cargo build --release --workspace
 python3 benches/bench_vs_ffmpeg.py
+
+# Native multi-threaded batch mode
+./target/release/unsetsox --batch ./in_dir ./out_dir --jobs 4 -t flac loudnorm -14 -1.0
 ```

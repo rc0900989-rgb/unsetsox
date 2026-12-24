@@ -31,6 +31,7 @@ pub struct SoxiArgs {
     pub field: Option<SoxiField>,
     pub verbosity: Option<u8>,
     pub show_help: bool,
+    pub json: bool,
     pub format_opts: FileFormatOptions,
     pub files: Vec<PathBuf>,
 }
@@ -47,6 +48,7 @@ where
     let mut field = None;
     let mut verbosity = None;
     let mut show_help = false;
+    let mut json = false;
     let mut format_opts = FileFormatOptions::default();
     let mut files = Vec::new();
     let mut end_of_flags = false;
@@ -62,6 +64,10 @@ where
         }
         if arg == "--help" || arg == "-h" {
             show_help = true;
+            continue;
+        }
+        if arg == "--json" {
+            json = true;
             continue;
         }
         if arg.as_str() == "-T" {
@@ -121,6 +127,7 @@ where
         field,
         verbosity,
         show_help,
+        json,
         format_opts,
         files,
     })
@@ -276,6 +283,54 @@ pub fn format_summary(path: &Path, meta: &AudioMetadata) -> String {
     lines.join("\n")
 }
 
+/// RFC 8259 JSON string escaping (zero external dependencies).
+fn json_escape(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() + 2);
+    out.push('"');
+    for ch in input.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{08}' => out.push_str("\\b"),
+            '\u{0C}' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                out.push_str(&format!("\\u{:04x}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Formats a single file's metadata as a structured JSON object (`unsetsoxi --json`).
+#[must_use]
+pub fn format_json_object(path: &Path, meta: &AudioMetadata) -> String {
+    let samples = meta.total_frames.unwrap_or(0);
+    let duration_secs = if meta.sample_rate > 0 {
+        (samples as f64) / f64::from(meta.sample_rate)
+    } else {
+        0.0
+    };
+    let bitrate = compute_bitrate_bps(meta).round() as u64;
+    let path_str = path.to_string_lossy();
+    format!(
+        "{{\n  \"path\": {},\n  \"format\": {},\n  \"sample_rate\": {},\n  \"channels\": {},\n  \"bits_per_sample\": {},\n  \"samples\": {},\n  \"duration_secs\": {:.6},\n  \"bitrate\": {},\n  \"encoding\": {}\n}}",
+        json_escape(&path_str),
+        json_escape(meta.file_format.as_sox_name()),
+        meta.sample_rate,
+        meta.channels,
+        meta.bits_per_sample,
+        samples,
+        duration_secs,
+        bitrate,
+        json_escape(meta.encoding.as_soxi_name()),
+    )
+}
+
 /// Writes a line to stdout without panicking on `BrokenPipe` (`EPIPE`).
 /// Returns `Ok(false)` if downstream closed the pipe.
 fn write_stdout_line(line: &str) -> io::Result<bool> {
@@ -303,7 +358,7 @@ where
 
     if parsed.show_help {
         let _ = write_stdout_line(
-            "Usage: unsetsoxi [-V[0-6]] [-t|-r|-c|-s|-d|-D|-b|-B|-p|-e|-a] infile1 [...]",
+            "Usage: unsetsoxi [--json] [-V[0-6]] [-t|-r|-c|-s|-d|-D|-b|-B|-p|-e|-a] infile1 [...]",
         );
         return ExitCode::SUCCESS;
     }
@@ -314,6 +369,57 @@ where
             "unsetsoxi FAIL soxi: no input files specified"
         );
         return ExitCode::from(1);
+    }
+
+    if parsed.json {
+        let mut failed = false;
+        let mut items = Vec::with_capacity(parsed.files.len());
+        for path in &parsed.files {
+            match inspect_file(path, &parsed.format_opts) {
+                Ok(meta) => items.push(format_json_object(path, &meta)),
+                Err(err) => {
+                    let _ = writeln!(
+                        io::stderr(),
+                        "unsetsoxi FAIL formats: can't open input file '{}': {err}",
+                        path.display()
+                    );
+                    failed = true;
+                }
+            }
+        }
+        let payload = if parsed.files.len() == 1 {
+            items.into_iter().next().unwrap_or_default()
+        } else {
+            let indented: Vec<String> = items
+                .into_iter()
+                .map(|obj| {
+                    obj.lines()
+                        .map(|l| format!("  {l}"))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                })
+                .collect();
+            if indented.is_empty() {
+                "[]".to_string()
+            } else {
+                format!("[\n{}\n]", indented.join(",\n"))
+            }
+        };
+        if !payload.is_empty() {
+            match write_stdout_line(&payload) {
+                Ok(true) => {}
+                Ok(false) => return ExitCode::SUCCESS,
+                Err(e) => {
+                    let _ = writeln!(io::stderr(), "unsetsoxi FAIL stdout: {e}");
+                    return ExitCode::from(2);
+                }
+            }
+        }
+        return if failed {
+            ExitCode::from(2)
+        } else {
+            ExitCode::SUCCESS
+        };
     }
 
     let mut failed = false;

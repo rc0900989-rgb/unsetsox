@@ -3,12 +3,16 @@
 use std::env;
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use unsetsox_cli::parser::parse_sox_args;
-use unsetsox_core::{build_effect, decode_file, encode_file, EffectChain};
+use unsetsox_cli::parser::{parse_batch_args, parse_sox_args, BatchCommand};
+use unsetsox_core::{
+    build_effect, decode_file, encode_file, EffectChain, FileFormat, FileFormatOptions,
+};
 
 /// Maximum bytes accepted from stdin to keep memory/disk bounded on untrusted pipes (256 MiB).
 const MAX_STDIN_BYTES: u64 = 256 * 1024 * 1024;
@@ -37,16 +41,192 @@ impl Drop for TempGuard {
 enum CliOutcome {
     Ok,
     BrokenPipe,
+    BatchPartialFailure,
+}
+
+fn is_supported_audio_ext(path: &Path) -> bool {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "wav" | "flac" | "aif" | "aiff" | "mp3" | "ogg" | "oga" | "raw"
+    )
+}
+
+fn collect_audio_files(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) -> io::Result<()> {
+    let mut entries: Vec<PathBuf> = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        entries.push(entry.path());
+    }
+    entries.sort();
+    for path in entries {
+        if path.is_dir() {
+            collect_audio_files(root, &path, out)?;
+        } else if path.is_file() && is_supported_audio_ext(&path) {
+            if let Ok(rel) = path.strip_prefix(root) {
+                out.push(rel.to_path_buf());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn output_extension_for(fmt: FileFormat) -> &'static str {
+    match fmt {
+        FileFormat::Wav => "wav",
+        FileFormat::Flac => "flac",
+        FileFormat::Aiff => "aiff",
+        FileFormat::Raw => "raw",
+        FileFormat::Mp3 => "mp3",
+        FileFormat::Ogg => "ogg",
+    }
+}
+
+fn process_single_batch_file(
+    batch: &BatchCommand,
+    rel_path: &Path,
+) -> std::result::Result<(), String> {
+    let in_path = batch.in_dir.join(rel_path);
+    let mut out_path = batch.out_dir.join(rel_path);
+    if let Some(target_fmt) = batch.output_opts.file_format {
+        out_path.set_extension(output_extension_for(target_fmt));
+    }
+
+    if let Some(parent) = out_path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("failed creating output dir: {e}"))?;
+    }
+
+    let in_opts = FileFormatOptions::default();
+    let (in_meta, buffer) = decode_file(&in_path, &in_opts).map_err(|e| e.to_string())?;
+
+    let mut chain = EffectChain::new();
+    for spec in &batch.effects {
+        let eff = build_effect(&spec.name, &spec.args).map_err(|e| e.to_string())?;
+        chain.push(eff);
+    }
+    let processed = chain.process_all(buffer).map_err(|e| e.to_string())?;
+
+    let mut out_opts = batch.output_opts.clone();
+    if out_opts.bits_per_sample.is_none() {
+        out_opts.bits_per_sample = Some(match in_meta.bits_per_sample {
+            16 | 24 | 32 => in_meta.bits_per_sample,
+            _ => 16,
+        });
+    }
+
+    // All writes go through `encode_file` -> `write_atomic_with` (sibling temp + sync_all + rename).
+    encode_file(&out_path, &processed, &out_opts).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn run_batch(args: &[String]) -> Result<CliOutcome, String> {
+    let batch = parse_batch_args(args)?;
+    if !batch.in_dir.is_dir() {
+        return Err(format!(
+            "batch input directory does not exist or is not a directory: '{}'",
+            batch.in_dir.display()
+        ));
+    }
+    // Validate effect specifications up front before spawning workers
+    for spec in &batch.effects {
+        let _ = build_effect(&spec.name, &spec.args).map_err(|e| e.to_string())?;
+    }
+
+    fs::create_dir_all(&batch.out_dir).map_err(|e| {
+        format!(
+            "failed creating batch output directory '{}': {e}",
+            batch.out_dir.display()
+        )
+    })?;
+
+    let mut rel_files = Vec::new();
+    collect_audio_files(&batch.in_dir, &batch.in_dir, &mut rel_files)
+        .map_err(|e| format!("failed scanning '{}': {e}", batch.in_dir.display()))?;
+
+    let total = rel_files.len();
+    let default_jobs = std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(1);
+    let jobs = batch.jobs.unwrap_or(default_jobs).max(1);
+    let worker_count = jobs.min(total.max(1));
+
+    let start = Instant::now();
+    let next_idx = AtomicUsize::new(0);
+    let succeeded = AtomicUsize::new(0);
+    let failures: Mutex<Vec<(PathBuf, String)>> = Mutex::new(Vec::new());
+
+    if total > 0 {
+        std::thread::scope(|scope| {
+            for _ in 0..worker_count {
+                scope.spawn(|| loop {
+                    let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                    if idx >= total {
+                        break;
+                    }
+                    let rel = &rel_files[idx];
+                    match process_single_batch_file(&batch, rel) {
+                        Ok(()) => {
+                            succeeded.fetch_add(1, Ordering::Relaxed);
+                        }
+                        Err(err) => {
+                            if let Ok(mut guard) = failures.lock() {
+                                guard.push((rel.clone(), err));
+                            }
+                        }
+                    }
+                });
+            }
+        });
+    }
+
+    let elapsed = start.elapsed().as_secs_f64();
+    let ok_count = succeeded.load(Ordering::Relaxed);
+    let mut err_list = failures
+        .into_inner()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    err_list.sort_by(|a, b| a.0.cmp(&b.0));
+    let fail_count = err_list.len();
+
+    for (rel, err) in &err_list {
+        let _ = writeln!(
+            io::stderr(),
+            "unsetsox batch FAIL '{}': {err}",
+            rel.display()
+        );
+    }
+
+    let mut out = io::stdout().lock();
+    if let Err(e) = writeln!(
+        out,
+        "unsetsox batch: processed={total} succeeded={ok_count} failed={fail_count} jobs={worker_count} elapsed={elapsed:.3}s"
+    ) {
+        if e.kind() == ErrorKind::BrokenPipe {
+            return Ok(CliOutcome::BrokenPipe);
+        }
+        return Err(format!("failed writing batch summary: {e}"));
+    }
+
+    if fail_count > 0 {
+        Ok(CliOutcome::BatchPartialFailure)
+    } else {
+        Ok(CliOutcome::Ok)
+    }
 }
 
 fn run() -> Result<CliOutcome, String> {
     let args: Vec<String> = env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("--batch") {
+        return run_batch(&args[1..]);
+    }
+
     let cmd = parse_sox_args(args)?;
     if cmd.show_help {
         let mut out = io::stdout().lock();
         if let Err(e) = writeln!(
             out,
-            "Usage: unsetsox [global-opts] [in-opts] infile [out-opts] outfile [effect [args]...]"
+            "Usage: unsetsox [global-opts] [in-opts] infile [out-opts] outfile [effect [args]...]\n       unsetsox --batch <in_dir> <out_dir> [--jobs N] [out-opts] [effect [args]...]"
         ) {
             if e.kind() == ErrorKind::BrokenPipe {
                 return Ok(CliOutcome::BrokenPipe);
@@ -130,6 +310,7 @@ fn run() -> Result<CliOutcome, String> {
 fn main() -> ExitCode {
     match run() {
         Ok(CliOutcome::Ok | CliOutcome::BrokenPipe) => ExitCode::SUCCESS,
+        Ok(CliOutcome::BatchPartialFailure) => ExitCode::from(2),
         Err(err) => {
             let _ = writeln!(io::stderr(), "unsetsox FAIL: {err}");
             ExitCode::from(2)

@@ -491,8 +491,9 @@ pub fn build_effect(name: &str, args: &[String]) -> Result<Box<dyn Effect>> {
         "stats" => Ok(Box::new(crate::dsp::StatsEffect::from_args(args)?)),
         "silence" => Ok(Box::new(crate::dsp::SilenceEffect::from_args(args)?)),
         "rate" => Ok(Box::new(crate::dsp::RateEffect::from_args(args)?)),
+        "loudnorm" => Ok(Box::new(crate::loudnorm::LoudnormEffect::from_args(args)?)),
         other => Err(CoreError::Unsupported(format!(
-            "unsupported effect '{other}' (out of scope for v0.1 per PLAN.md §2.2)"
+            "unsupported effect '{other}' (out of scope for v0.2)"
         ))),
     }
 }

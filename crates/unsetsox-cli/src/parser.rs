@@ -27,6 +27,17 @@ pub struct SoxCommand {
     pub effects: Vec<EffectSpec>,
 }
 
+/// Parsed multi-threaded directory batch command (`unsetsox --batch ...`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BatchCommand {
+    pub in_dir: PathBuf,
+    pub out_dir: PathBuf,
+    pub jobs: Option<usize>,
+    pub no_dither: bool,
+    pub output_opts: FileFormatOptions,
+    pub effects: Vec<EffectSpec>,
+}
+
 const KNOWN_EFFECTS: &[&str] = &[
     "trim",
     "pad",
@@ -41,6 +52,7 @@ const KNOWN_EFFECTS: &[&str] = &[
     "equalizer",
     "stats",
     "norm",
+    "loudnorm",
     "reverb",
     "chorus",
     "flanger",
@@ -242,6 +254,108 @@ where
         input_path,
         output_opts,
         output_path,
+        effects,
+    })
+}
+
+/// Parses `unsetsox --batch <in_dir> <out_dir> [--jobs N] [out-opts] [effects...]`,
+/// receiving the tokens after `--batch`.
+pub fn parse_batch_args<I, S>(args: I) -> std::result::Result<BatchCommand, String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let raw: Vec<String> = args.into_iter().map(|s| s.as_ref().to_string()).collect();
+    let mut iter = raw.into_iter();
+
+    let mut in_dir: Option<PathBuf> = None;
+    let mut out_dir: Option<PathBuf> = None;
+    let mut jobs: Option<usize> = None;
+    let mut no_dither = false;
+    let mut output_opts = FileFormatOptions::default();
+    let mut effects: Vec<EffectSpec> = Vec::new();
+    let mut in_effects = false;
+
+    while let Some(tok) = iter.next() {
+        if !in_effects {
+            if tok == "--jobs" || tok == "-j" {
+                let v = iter
+                    .next()
+                    .ok_or_else(|| format!("option {tok} requires a positive integer"))?;
+                let n: usize = v
+                    .parse()
+                    .map_err(|_| format!("invalid worker count '{v}' for {tok}"))?;
+                if n == 0 {
+                    return Err(format!("option {tok} must be >= 1"));
+                }
+                jobs = Some(n);
+                continue;
+            }
+            if let Some(v) = tok.strip_prefix("--jobs=") {
+                let n: usize = v
+                    .parse()
+                    .map_err(|_| format!("invalid worker count '{v}' for --jobs"))?;
+                if n == 0 {
+                    return Err("option --jobs must be >= 1".to_string());
+                }
+                jobs = Some(n);
+                continue;
+            }
+            if tok == "-D" || tok == "--no-dither" {
+                no_dither = true;
+                continue;
+            }
+            if in_dir.is_none() {
+                if tok.starts_with('-') {
+                    return Err(format!("unknown batch option before <in_dir>: '{tok}'"));
+                }
+                in_dir = Some(PathBuf::from(tok));
+                continue;
+            }
+            if out_dir.is_none() {
+                if tok.starts_with('-') {
+                    return Err(format!("unknown batch option before <out_dir>: '{tok}'"));
+                }
+                out_dir = Some(PathBuf::from(tok));
+                continue;
+            }
+            if parse_format_opt(&tok, &mut iter, &mut output_opts)? {
+                continue;
+            }
+            if tok.starts_with('-') {
+                return Err(format!("unknown batch output option: '{tok}'"));
+            }
+            in_effects = true;
+        }
+
+        if tok == ":" {
+            continue;
+        }
+        if effects.is_empty() || is_effect_name(&tok) {
+            effects.push(EffectSpec {
+                name: tok,
+                args: Vec::new(),
+            });
+        } else if let Some(last) = effects.last_mut() {
+            last.args.push(tok);
+        }
+    }
+
+    let in_dir = in_dir.ok_or_else(|| {
+        "missing <in_dir>: Usage: unsetsox --batch <in_dir> <out_dir> [--jobs N] [out-opts] [effects...]"
+            .to_string()
+    })?;
+    let out_dir = out_dir.ok_or_else(|| {
+        "missing <out_dir>: Usage: unsetsox --batch <in_dir> <out_dir> [--jobs N] [out-opts] [effects...]"
+            .to_string()
+    })?;
+
+    Ok(BatchCommand {
+        in_dir,
+        out_dir,
+        jobs,
+        no_dither,
+        output_opts,
         effects,
     })
 }
