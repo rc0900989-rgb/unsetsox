@@ -1,0 +1,7 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/unsetsox-core",
+    "crates/unsetsox-cli",
+    "crates/unsetsox-oracle",
+]

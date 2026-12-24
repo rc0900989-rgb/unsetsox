@@ -1,0 +1,25 @@
+# Build artifacts
+/target/
+**/*.rs.bk
+
+# Generated audio and large fixtures (AGENTS.md §2.4, §2.5)
+*.wav
+*.flac
+*.aiff
+*.aif
+*.raw
+*.mp3
+*.ogg
+*.pcm
+corpus/synthetic/out/
+corpus/cve/dumps/
+!corpus/cve/cve_*
+.oracle-tmp/
+.tools/
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+Microsoft/

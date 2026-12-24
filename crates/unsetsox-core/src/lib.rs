@@ -1,0 +1,32 @@
+#![forbid(unsafe_code)]
+#![deny(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::todo,
+    clippy::unimplemented,
+    clippy::unreachable
+)]
+
+//! `unsetsox-core`: Pure-Rust, zero-C-dependency audio engine for `unsetsox`.
+//!
+//! All internal audio processing uses unified `f64` samples in `[-1.0, 1.0]`.
+
+pub mod aiff;
+pub mod codec;
+pub mod dsp;
+pub mod effect;
+pub mod error;
+pub mod flac;
+pub mod format;
+pub mod mp3_ogg;
+pub mod pipeline;
+pub mod raw;
+pub mod wav;
+
+pub use codec::{decode_file, encode_file, inspect_file, resolve_format};
+pub use effect::{build_effect, Effect, EffectChain};
+pub use error::{CoreError, Result};
+pub use format::{AudioFormat, AudioMetadata, Encoding, Endianness, FileFormat, FileFormatOptions};
+pub use pipeline::AudioBuffer;
+pub use wav::inspect_wav;

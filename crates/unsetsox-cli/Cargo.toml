@@ -1,0 +1,17 @@
+[package]
+name = "unsetsox-cli"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+authors = ["UnsetLab"]
+
+[[bin]]
+name = "unsetsox"
+path = "src/bin/unsetsox.rs"
+
+[[bin]]
+name = "unsetsoxi"
+path = "src/bin/unsetsoxi.rs"
+
+[dependencies]
+unsetsox-core = { path = "../unsetsox-core" }

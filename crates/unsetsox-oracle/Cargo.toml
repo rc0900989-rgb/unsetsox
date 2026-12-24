@@ -1,0 +1,9 @@
+[package]
+name = "unsetsox-oracle"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+authors = ["UnsetLab"]
+
+[dependencies]
+unsetsox-core = { path = "../unsetsox-core" }
