@@ -374,30 +374,83 @@ impl Effect for BiquadEffect {
     fn process(&mut self, input: &AudioBuffer) -> Result<AudioBuffer> {
         let fmt = input.format();
         let ch = fmt.channels as usize;
-        let frames = input.frames();
         let c = compute_biquad(self.kind, f64::from(fmt.sample_rate));
 
         let mut samples = input.samples().to_vec();
-        let mut x1 = vec![0.0_f64; ch];
-        let mut x2 = vec![0.0_f64; ch];
-        let mut y1 = vec![0.0_f64; ch];
-        let mut y2 = vec![0.0_f64; ch];
-
-        for f in 0..frames {
-            for ch_i in 0..ch {
-                let idx = f * ch + ch_i;
-                let x = samples[idx];
-                let y = c.b0 * x + c.b1 * x1[ch_i] + c.b2 * x2[ch_i]
-                    - c.a1 * y1[ch_i]
-                    - c.a2 * y2[ch_i];
-                x2[ch_i] = x1[ch_i];
-                x1[ch_i] = x;
-                y2[ch_i] = y1[ch_i];
-                y1[ch_i] = y;
-                samples[idx] = y;
-            }
-        }
+        biquad_process_in_place(&mut samples, ch, c.b0, c.b1, c.b2, c.a1, c.a2);
         AudioBuffer::from_interleaved(fmt, samples)
+    }
+}
+
+/// Zero-allocation in-place biquad filter kernel (up to `MAX_CHANNELS` channels).
+pub fn biquad_process_in_place(
+    samples: &mut [f64],
+    ch: usize,
+    b0: f64,
+    b1: f64,
+    b2: f64,
+    a1: f64,
+    a2: f64,
+) {
+    if ch == 0 || ch > crate::format::MAX_CHANNELS as usize {
+        return;
+    }
+    if ch == 1 {
+        let (mut x1, mut x2, mut y1, mut y2) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
+        for s in samples.iter_mut() {
+            let x = *s;
+            let y = b0 * x + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2;
+            x2 = x1;
+            x1 = x;
+            y2 = y1;
+            y1 = y;
+            *s = y;
+        }
+        return;
+    }
+    if ch == 2 {
+        let (mut x1l, mut x2l, mut y1l, mut y2l) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
+        let (mut x1r, mut x2r, mut y1r, mut y2r) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
+        for pair in samples.chunks_exact_mut(2) {
+            let xl = pair[0];
+            let yl = b0 * xl + b1 * x1l + b2 * x2l - a1 * y1l - a2 * y2l;
+            x2l = x1l;
+            x1l = xl;
+            y2l = y1l;
+            y1l = yl;
+            pair[0] = yl;
+
+            let xr = pair[1];
+            let yr = b0 * xr + b1 * x1r + b2 * x2r - a1 * y1r - a2 * y2r;
+            x2r = x1r;
+            x1r = xr;
+            y2r = y1r;
+            y1r = yr;
+            pair[1] = yr;
+        }
+        return;
+    }
+    let mut x1 = [0.0_f64; crate::format::MAX_CHANNELS as usize];
+    let mut x2 = [0.0_f64; crate::format::MAX_CHANNELS as usize];
+    let mut y1 = [0.0_f64; crate::format::MAX_CHANNELS as usize];
+    let mut y2 = [0.0_f64; crate::format::MAX_CHANNELS as usize];
+    for frame in samples.chunks_exact_mut(ch) {
+        for c in 0..ch {
+            let x = frame[c];
+            let y = b0 * x + b1 * x1[c] + b2 * x2[c] - a1 * y1[c] - a2 * y2[c];
+            x2[c] = x1[c];
+            x1[c] = x;
+            y2[c] = y1[c];
+            y1[c] = y;
+            frame[c] = y;
+        }
+    }
+}
+
+/// Zero-allocation in-place linear gain scaling kernel (LLVM auto-vectorizable).
+pub fn gain_process_in_place(samples: &mut [f64], linear_gain: f64) {
+    for s in samples.iter_mut() {
+        *s *= linear_gain;
     }
 }
 
@@ -723,7 +776,7 @@ impl Effect for SilenceEffect {
 }
 
 // ============================================================================
-// 6. rate (linear-phase Kaiser-windowed sinc resampler in f64)
+// 6. rate (linear-phase polyphase Kaiser-windowed sinc resampler in f64)
 // ============================================================================
 
 fn bessel_i0(x: f64) -> f64 {
@@ -738,6 +791,273 @@ fn bessel_i0(x: f64) -> f64 {
         }
     }
     sum
+}
+
+fn gcd_u64(mut a: u64, mut b: u64) -> u64 {
+    while b != 0 {
+        let t = a % b;
+        a = b;
+        b = t;
+    }
+    a.max(1)
+}
+
+/// Precomputed polyphase Kaiser-windowed sinc resampler.
+///
+/// Table construction allocates once per sample-rate pair; `process_into`
+/// performs strictly **zero heap allocations** in the hot convolution loop.
+pub struct PolyphaseResampler {
+    in_rate: u32,
+    out_rate: u32,
+    ratio: f64,
+    half_taps: usize,
+    num_taps: usize,
+    /// Exact rational phase count when `up <= MAX_EXACT_PHASES`, else 0 (interpolated).
+    exact_up: u64,
+    exact_down: u64,
+    num_phases: usize,
+    /// Flattened normalized tap weights: `table[phase * num_taps + tap]`.
+    table: Vec<f64>,
+}
+
+const MAX_EXACT_PHASES: u64 = 1024;
+const INTERP_PHASES: usize = 1024;
+
+impl PolyphaseResampler {
+    /// Builds a linear-phase Kaiser-windowed sinc polyphase filter bank.
+    pub fn new(in_rate: u32, out_rate: u32) -> Result<Self> {
+        let _ = AudioFormat::try_new(in_rate, 1)?;
+        let _ = AudioFormat::try_new(out_rate, 1)?;
+
+        let ratio = f64::from(out_rate) / f64::from(in_rate);
+        // Linear-phase Kaiser-windowed sinc matching SoX default -h quality
+        // (bw = 0.95 => -6 dB point at (1 + 0.95)/2 = 0.975 of Nyquist)
+        let cutoff = 0.9565_f64.min(ratio * 0.9565);
+        let half_taps = if ratio < 1.0 {
+            (128.0 / ratio).ceil().min(512.0) as usize
+        } else {
+            96usize
+        };
+        let num_taps = half_taps * 2 + 1;
+        let beta = 13.0_f64;
+        let i0_beta = bessel_i0(beta);
+
+        let g = gcd_u64(u64::from(in_rate), u64::from(out_rate));
+        let up = u64::from(out_rate) / g;
+        let down = u64::from(in_rate) / g;
+
+        let (exact_up, exact_down, num_phases) = if up <= MAX_EXACT_PHASES {
+            (up, down, up as usize)
+        } else {
+            (0, 0, INTERP_PHASES + 1)
+        };
+
+        let mut table = vec![0.0_f64; num_phases * num_taps];
+        let half_f = half_taps as f64;
+
+        for p in 0..num_phases {
+            let frac = if exact_up > 0 {
+                let num = ((p as u64) * exact_down) % exact_up;
+                (num as f64) / (exact_up as f64)
+            } else {
+                (p as f64) / (INTERP_PHASES as f64)
+            };
+
+            let row = &mut table[p * num_taps..(p + 1) * num_taps];
+            let mut wsum = 0.0_f64;
+            for (t, slot) in row.iter_mut().enumerate() {
+                let k = (t as i64) - (half_taps as i64);
+                let dist = frac - (k as f64);
+                let u = dist / half_f;
+                let w = if u.abs() >= 1.0 {
+                    0.0
+                } else {
+                    let win = bessel_i0(beta * (1.0 - u * u).max(0.0).sqrt()) / i0_beta;
+                    let x = dist * cutoff;
+                    let sinc = if x.abs() < 1e-12 {
+                        1.0
+                    } else {
+                        (PI * x).sin() / (PI * x)
+                    };
+                    sinc * win
+                };
+                *slot = w;
+                wsum += w;
+            }
+            if wsum.abs() > 1e-12 {
+                let inv = 1.0 / wsum;
+                for w in row.iter_mut() {
+                    *w *= inv;
+                }
+            }
+        }
+
+        Ok(Self {
+            in_rate,
+            out_rate,
+            ratio,
+            half_taps,
+            num_taps,
+            exact_up,
+            exact_down,
+            num_phases,
+            table,
+        })
+    }
+
+    /// Computes expected output frame count for `in_frames`.
+    #[must_use]
+    pub fn output_frames(&self, in_frames: usize) -> usize {
+        if self.in_rate == self.out_rate {
+            return in_frames;
+        }
+        ((in_frames as f64) * self.ratio + 0.5).floor() as usize
+    }
+
+    /// Resamples interleaved `src` into pre-allocated interleaved `dst` with
+    /// **zero heap allocations**.
+    pub fn process_into(&self, src: &[f64], ch: usize, dst: &mut [f64]) -> Result<()> {
+        if ch == 0 || ch > crate::format::MAX_CHANNELS as usize {
+            return Err(CoreError::InvalidInput(format!(
+                "invalid channel count {ch}"
+            )));
+        }
+        let in_frames = src.len() / ch;
+        let out_frames = dst.len() / ch;
+        if in_frames == 0 || out_frames == 0 {
+            return Ok(());
+        }
+        if self.in_rate == self.out_rate {
+            let n = src.len().min(dst.len());
+            dst[..n].copy_from_slice(&src[..n]);
+            return Ok(());
+        }
+
+        let half = self.half_taps as i64;
+        let num_taps = self.num_taps;
+        let in_frames_i64 = in_frames as i64;
+        let mut acc_buf = [0.0_f64; crate::format::MAX_CHANNELS as usize];
+
+        for of in 0..out_frames {
+            let (base, phase_idx, interp_alpha) = if self.exact_up > 0 {
+                let num = (of as u64) * self.exact_down;
+                let base = (num / self.exact_up) as i64;
+                let phase = (of as u64 % self.exact_up) as usize;
+                (base, phase, 0.0_f64)
+            } else {
+                let center = (of as f64) / self.ratio;
+                let base = center.floor() as i64;
+                let frac = center - (base as f64);
+                let scaled = frac * (INTERP_PHASES as f64);
+                let p0 = (scaled.floor() as usize).min(self.num_phases.saturating_sub(2));
+                (base, p0, scaled - (p0 as f64))
+            };
+
+            let first_idx = base - half;
+            let last_idx = base + half;
+
+            // Fast interior path: zero per-tap bounds checks, LLVM auto-vectorizable
+            if first_idx >= 0 && last_idx < in_frames_i64 && self.exact_up > 0 {
+                let start_frame = first_idx as usize;
+                let taps = &self.table[phase_idx * num_taps..(phase_idx + 1) * num_taps];
+                if ch == 1 {
+                    let s_win = &src[start_frame..start_frame + num_taps];
+                    let mut a0 = 0.0_f64;
+                    let mut a1 = 0.0_f64;
+                    let mut a2 = 0.0_f64;
+                    let mut a3 = 0.0_f64;
+                    let s_chunks = s_win.chunks_exact(4);
+                    let w_chunks = taps.chunks_exact(4);
+                    let s_rem = s_chunks.remainder();
+                    let w_rem = w_chunks.remainder();
+                    for (sc, wc) in s_chunks.zip(w_chunks) {
+                        a0 += sc[0] * wc[0];
+                        a1 += sc[1] * wc[1];
+                        a2 += sc[2] * wc[2];
+                        a3 += sc[3] * wc[3];
+                    }
+                    let mut sum = (a0 + a1) + (a2 + a3);
+                    for (&s, &w) in s_rem.iter().zip(w_rem.iter()) {
+                        sum += s * w;
+                    }
+                    dst[of] = sum;
+                } else if ch == 2 {
+                    let s_win = &src[start_frame * 2..(start_frame + num_taps) * 2];
+                    let (mut l0, mut l1, mut l2, mut l3) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
+                    let (mut r0, mut r1, mut r2, mut r3) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
+                    let s_chunks = s_win.chunks_exact(8);
+                    let w_chunks = taps.chunks_exact(4);
+                    let s_rem = s_chunks.remainder();
+                    let w_rem = w_chunks.remainder();
+                    for (sc, wc) in s_chunks.zip(w_chunks) {
+                        l0 += sc[0] * wc[0];
+                        r0 += sc[1] * wc[0];
+                        l1 += sc[2] * wc[1];
+                        r1 += sc[3] * wc[1];
+                        l2 += sc[4] * wc[2];
+                        r2 += sc[5] * wc[2];
+                        l3 += sc[6] * wc[3];
+                        r3 += sc[7] * wc[3];
+                    }
+                    let mut acc_l = (l0 + l1) + (l2 + l3);
+                    let mut acc_r = (r0 + r1) + (r2 + r3);
+                    for (pair, &w) in s_rem.chunks_exact(2).zip(w_rem.iter()) {
+                        acc_l += pair[0] * w;
+                        acc_r += pair[1] * w;
+                    }
+                    dst[of * 2] = acc_l;
+                    dst[of * 2 + 1] = acc_r;
+                } else {
+                    for v in acc_buf[..ch].iter_mut() {
+                        *v = 0.0;
+                    }
+                    let s_win = &src[start_frame * ch..(start_frame + num_taps) * ch];
+                    for (frame_s, &w) in s_win.chunks_exact(ch).zip(taps.iter()) {
+                        for (a, &s) in acc_buf[..ch].iter_mut().zip(frame_s.iter()) {
+                            *a += s * w;
+                        }
+                    }
+                    dst[of * ch..of * ch + ch].copy_from_slice(&acc_buf[..ch]);
+                }
+            } else {
+                // Boundary or non-rational interpolated path (still 0 heap allocations)
+                for v in acc_buf[..ch].iter_mut() {
+                    *v = 0.0;
+                }
+                let row0 = &self.table[phase_idx * num_taps..(phase_idx + 1) * num_taps];
+                let row1 = if self.exact_up == 0 {
+                    &self.table[(phase_idx + 1) * num_taps..(phase_idx + 2) * num_taps]
+                } else {
+                    row0
+                };
+                let one_minus = 1.0 - interp_alpha;
+                let mut wsum = 0.0_f64;
+                for t in 0..num_taps {
+                    let idx = first_idx + (t as i64);
+                    let w = if self.exact_up > 0 {
+                        row0[t]
+                    } else {
+                        row0[t] * one_minus + row1[t] * interp_alpha
+                    };
+                    wsum += w;
+                    if idx >= 0 && idx < in_frames_i64 {
+                        let s_off = (idx as usize) * ch;
+                        for c in 0..ch {
+                            acc_buf[c] += src[s_off + c] * w;
+                        }
+                    }
+                }
+                if wsum.abs() > 1e-12 {
+                    let inv = 1.0 / wsum;
+                    let d_off = of * ch;
+                    for c in 0..ch {
+                        dst[d_off + c] = acc_buf[c] * inv;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 pub struct RateEffect {
@@ -787,60 +1107,10 @@ impl Effect for RateEffect {
             return AudioBuffer::try_zeros(out_fmt, 0);
         }
 
-        let ratio = f64::from(self.target_rate) / f64::from(in_fmt.sample_rate);
-        let out_frames = ((in_frames as f64) * ratio + 0.5).floor() as usize;
-
-        // Linear-phase Kaiser-windowed sinc matching SoX default -h quality
-        // (bw = 0.95 => -6 dB point at (1 + 0.95)/2 = 0.975 of Nyquist)
-        let cutoff = 0.9565_f64.min(ratio * 0.9565);
-        let half_taps: i64 = if ratio < 1.0 {
-            (128.0 / ratio).ceil().min(512.0) as i64
-        } else {
-            96
-        };
-        let beta = 13.0_f64;
-        let i0_beta = bessel_i0(beta);
-        let src = input.samples();
+        let resampler = PolyphaseResampler::new(in_fmt.sample_rate, self.target_rate)?;
+        let out_frames = resampler.output_frames(in_frames);
         let mut out = AudioBuffer::try_zeros(out_fmt, out_frames)?;
-        let dst = out.samples_mut();
-
-        for of in 0..out_frames {
-            let center = (of as f64) / ratio;
-            let base = center.floor() as i64;
-            let mut weights_sum = 0.0_f64;
-            let mut acc = vec![0.0_f64; ch];
-
-            for k in -half_taps..=half_taps {
-                let idx = base + k;
-                let dist = center - (idx as f64);
-                let u = dist / (half_taps as f64);
-                if u.abs() >= 1.0 {
-                    continue;
-                }
-                let win = bessel_i0(beta * (1.0 - u * u).max(0.0).sqrt()) / i0_beta;
-                let x = dist * cutoff;
-                let sinc = if x.abs() < 1e-12 {
-                    1.0
-                } else {
-                    (PI * x).sin() / (PI * x)
-                };
-                let w = sinc * win;
-                weights_sum += w;
-                if idx >= 0 && (idx as usize) < in_frames {
-                    let s_off = (idx as usize) * ch;
-                    for c in 0..ch {
-                        acc[c] += src[s_off + c] * w;
-                    }
-                }
-            }
-            if weights_sum.abs() > 1e-12 {
-                let inv = 1.0 / weights_sum;
-                let d_off = of * ch;
-                for c in 0..ch {
-                    dst[d_off + c] = acc[c] * inv;
-                }
-            }
-        }
+        resampler.process_into(input.samples(), ch, out.samples_mut())?;
         Ok(out)
     }
 }
