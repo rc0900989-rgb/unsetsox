@@ -2,7 +2,7 @@
 
 use std::env;
 use std::fs::{self, File};
-use std::io::{self, Read, Write};
+use std::io::{self, ErrorKind, Read, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -34,14 +34,26 @@ impl Drop for TempGuard {
     }
 }
 
-fn run() -> Result<(), String> {
+enum CliOutcome {
+    Ok,
+    BrokenPipe,
+}
+
+fn run() -> Result<CliOutcome, String> {
     let args: Vec<String> = env::args().skip(1).collect();
     let cmd = parse_sox_args(args)?;
     if cmd.show_help {
-        println!(
+        let mut out = io::stdout().lock();
+        if let Err(e) = writeln!(
+            out,
             "Usage: unsetsox [global-opts] [in-opts] infile [out-opts] outfile [effect [args]...]"
-        );
-        return Ok(());
+        ) {
+            if e.kind() == ErrorKind::BrokenPipe {
+                return Ok(CliOutcome::BrokenPipe);
+            }
+            return Err(format!("failed writing stdout: {e}"));
+        }
+        return Ok(CliOutcome::Ok);
     }
 
     let mut in_guard = TempGuard(None);
@@ -50,15 +62,14 @@ fn run() -> Result<(), String> {
             return Err("reading from stdin ('-') requires an explicit -t <format>".to_string());
         }
         let tmp_in = unique_pipe_temp("in");
+        in_guard.0 = Some(tmp_in.clone());
         let mut f = File::create(&tmp_in).map_err(|e| format!("stdin temp create failed: {e}"))?;
         let mut limited = io::stdin().take(MAX_STDIN_BYTES + 1);
         let copied =
             io::copy(&mut limited, &mut f).map_err(|e| format!("failed reading stdin: {e}"))?;
         if copied > MAX_STDIN_BYTES {
-            let _ = fs::remove_file(&tmp_in);
             return Err(format!("stdin exceeds {MAX_STDIN_BYTES} byte safety limit"));
         }
-        in_guard.0 = Some(tmp_in.clone());
         tmp_in
     } else {
         cmd.input_path.clone()
@@ -84,7 +95,7 @@ fn run() -> Result<(), String> {
     }
 
     if cmd.output_path.as_os_str() == "-n" {
-        return Ok(());
+        return Ok(CliOutcome::Ok);
     }
 
     if cmd.output_path.as_os_str() == "-" {
@@ -97,22 +108,30 @@ fn run() -> Result<(), String> {
         let mut f = File::open(&tmp_out).map_err(|e| format!("stdout temp read failed: {e}"))?;
         let stdout = io::stdout();
         let mut handle = stdout.lock();
-        io::copy(&mut f, &mut handle).map_err(|e| format!("failed writing stdout: {e}"))?;
-        handle
-            .flush()
-            .map_err(|e| format!("failed flushing stdout: {e}"))?;
-        return Ok(());
+        if let Err(e) = io::copy(&mut f, &mut handle) {
+            if e.kind() == ErrorKind::BrokenPipe {
+                return Ok(CliOutcome::BrokenPipe);
+            }
+            return Err(format!("failed writing stdout: {e}"));
+        }
+        if let Err(e) = handle.flush() {
+            if e.kind() == ErrorKind::BrokenPipe {
+                return Ok(CliOutcome::BrokenPipe);
+            }
+            return Err(format!("failed flushing stdout: {e}"));
+        }
+        return Ok(CliOutcome::Ok);
     }
 
     encode_file(&cmd.output_path, &processed, &out_opts).map_err(|e| e.to_string())?;
-    Ok(())
+    Ok(CliOutcome::Ok)
 }
 
 fn main() -> ExitCode {
     match run() {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(CliOutcome::Ok | CliOutcome::BrokenPipe) => ExitCode::SUCCESS,
         Err(err) => {
-            eprintln!("unsetsox FAIL: {err}");
+            let _ = writeln!(io::stderr(), "unsetsox FAIL: {err}");
             ExitCode::from(2)
         }
     }

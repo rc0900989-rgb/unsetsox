@@ -3,6 +3,7 @@
 use std::path::Path;
 
 use crate::aiff::{decode_aiff, encode_aiff, inspect_aiff};
+use crate::atomic::write_atomic_with;
 use crate::error::{CoreError, Result};
 use crate::flac::{decode_flac, encode_flac, inspect_flac};
 use crate::format::{AudioMetadata, FileFormat, FileFormatOptions};
@@ -55,17 +56,24 @@ pub fn decode_file(path: &Path, opts: &FileFormatOptions) -> Result<(AudioMetada
     }
 }
 
-/// Encodes an `AudioBuffer` into any supported output format.
+/// Encodes an `AudioBuffer` into any supported output format using atomic
+/// sibling-temp + fsync + rename persistence for regular files.
 pub fn encode_file(path: &Path, buffer: &AudioBuffer, opts: &FileFormatOptions) -> Result<()> {
     let fmt = resolve_format(path, opts)?;
-    match fmt {
-        FileFormat::Wav => encode_wav(path, buffer, opts),
-        FileFormat::Flac => encode_flac(path, buffer, opts),
-        FileFormat::Aiff => encode_aiff(path, buffer, opts),
-        FileFormat::Raw => encode_raw(path, buffer, opts),
+    if matches!(fmt, FileFormat::Mp3 | FileFormat::Ogg) {
+        return Err(CoreError::Unsupported(format!(
+            "{:?} encode is out of scope for v0.1 (PLAN.md §2.2)",
+            fmt
+        )));
+    }
+    write_atomic_with(path, |tmp| match fmt {
+        FileFormat::Wav => encode_wav(tmp, buffer, opts),
+        FileFormat::Flac => encode_flac(tmp, buffer, opts),
+        FileFormat::Aiff => encode_aiff(tmp, buffer, opts),
+        FileFormat::Raw => encode_raw(tmp, buffer, opts),
         FileFormat::Mp3 | FileFormat::Ogg => Err(CoreError::Unsupported(format!(
             "{:?} encode is out of scope for v0.1 (PLAN.md §2.2)",
             fmt
         ))),
-    }
+    })
 }

@@ -13,6 +13,7 @@
 //! All internal audio processing uses unified `f64` samples in `[-1.0, 1.0]`.
 
 pub mod aiff;
+pub mod atomic;
 pub mod codec;
 pub mod dsp;
 pub mod effect;
@@ -24,6 +25,7 @@ pub mod pipeline;
 pub mod raw;
 pub mod wav;
 
+pub use atomic::write_atomic_with;
 pub use codec::{decode_file, encode_file, inspect_file, resolve_format};
 pub use effect::{build_effect, Effect, EffectChain};
 pub use error::{CoreError, Result};

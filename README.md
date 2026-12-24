@@ -38,6 +38,7 @@ unsetsox -t wav - -t wav - gain -3 < in.wav > out.wav
 - **1,000-file batch benchmark (Linux release vs `sox v14.4.2`)**: `unsetsox` **1.54s (647.7 files/s, 4.62 MiB Peak RSS)** vs `sox` **2.05s (488.1 files/s, 4.62 MiB Peak RSS)** — **1.33x faster**.
 - **CVE crash-free regression (`corpus/cve/`)**: **19 / 19 PASS** (0 panics, bounded memory, clean non-zero exits; includes 3 real malformed WAV/AIFF reproducers that trigger `SIGFPE` crashes on `SoX v14.4.2` while `unsetsox` exits cleanly with code `2`).
 - **Formal verification ([`KANI_REPORT.md`](KANI_REPORT.md))**: **10 / 10 Kani proof harnesses verified** (`Kani 0.69.0` / `CBMC 6.11.0`, **4,163 checks, 0 failures**) proving 0 panic, 0 integer overflow, 0 div-by-zero, and 0 out-of-bounds access across WAV/AIFF/FLAC header parsers, `AudioFormat`, and PCM quantization.
+- **Atomic persistence, fault injection & branch coverage ([`FAULT_INJECTION_AND_COVERAGE.md`](FAULT_INJECTION_AND_COVERAGE.md))**: Sibling-temp + `sync_all` + atomic `rename` with RAII rollback; **11 / 11 fault-injection tests PASS** (`ENOSPC` / `/dev/full`, `EPIPE` broken pipes, `EIO` & byte-offset truncation sweep across all codecs — 0 panics, 0 half-written dirty files, 0 leaked temps); **74.87% lines / 74.26% regions / 63.60% branches** verified via LLVM branch coverage.
 
 ## Benchmarks
 

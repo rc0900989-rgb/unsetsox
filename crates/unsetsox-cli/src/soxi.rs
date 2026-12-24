@@ -1,5 +1,6 @@
 //! `unsetsoxi` — SoX-compatible metadata inspector (M2: WAV, FLAC, AIFF, RAW).
 
+use std::io::{self, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -275,6 +276,17 @@ pub fn format_summary(path: &Path, meta: &AudioMetadata) -> String {
     lines.join("\n")
 }
 
+/// Writes a line to stdout without panicking on `BrokenPipe` (`EPIPE`).
+/// Returns `Ok(false)` if downstream closed the pipe.
+fn write_stdout_line(line: &str) -> io::Result<bool> {
+    let mut out = io::stdout().lock();
+    match writeln!(out, "{line}") {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == ErrorKind::BrokenPipe => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
 /// Entry point for the `unsetsoxi` binary.
 pub fn run<I, S>(args: I) -> ExitCode
 where
@@ -284,18 +296,23 @@ where
     let parsed = match parse_args(args) {
         Ok(a) => a,
         Err(err) => {
-            eprintln!("unsetsoxi FAIL soxi: {err}");
+            let _ = writeln!(io::stderr(), "unsetsoxi FAIL soxi: {err}");
             return ExitCode::from(1);
         }
     };
 
     if parsed.show_help {
-        println!("Usage: unsetsoxi [-V[0-6]] [-t|-r|-c|-s|-d|-D|-b|-B|-p|-e|-a] infile1 [...]");
+        let _ = write_stdout_line(
+            "Usage: unsetsoxi [-V[0-6]] [-t|-r|-c|-s|-d|-D|-b|-B|-p|-e|-a] infile1 [...]",
+        );
         return ExitCode::SUCCESS;
     }
 
     if parsed.files.is_empty() {
-        eprintln!("unsetsoxi FAIL soxi: no input files specified");
+        let _ = writeln!(
+            io::stderr(),
+            "unsetsoxi FAIL soxi: no input files specified"
+        );
         return ExitCode::from(1);
     }
 
@@ -312,21 +329,28 @@ where
                         total_duration_secs += (frames as f64) / f64::from(sr);
                     }
                 }
-                match parsed.field {
-                    None => {
-                        println!("\n{}\n", format_summary(path, &meta));
-                    }
+                let write_res = match parsed.field {
+                    None => write_stdout_line(&format!("\n{}\n", format_summary(path, &meta))),
                     Some(field) => {
                         let rendered = format_field(field, &meta);
                         if field == SoxiField::Annotations && rendered.is_empty() {
                             continue;
                         }
-                        println!("{rendered}");
+                        write_stdout_line(&rendered)
+                    }
+                };
+                match write_res {
+                    Ok(true) => {}
+                    Ok(false) => return ExitCode::SUCCESS,
+                    Err(e) => {
+                        let _ = writeln!(io::stderr(), "unsetsoxi FAIL stdout: {e}");
+                        return ExitCode::from(2);
                     }
                 }
             }
             Err(err) => {
-                eprintln!(
+                let _ = writeln!(
+                    io::stderr(),
                     "unsetsoxi FAIL formats: can't open input file '{}': {err}",
                     path.display()
                 );
@@ -336,11 +360,15 @@ where
     }
 
     if parsed.field.is_none() && parsed.files.len() > 1 && succeeded_count == parsed.files.len() {
-        println!(
+        let line = format!(
             "Total Duration of {} files: {}",
             parsed.files.len(),
             format_seconds_hms(total_duration_secs)
         );
+        if let Err(e) = write_stdout_line(&line) {
+            let _ = writeln!(io::stderr(), "unsetsoxi FAIL stdout: {e}");
+            return ExitCode::from(2);
+        }
     }
 
     if failed {
