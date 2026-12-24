@@ -24,7 +24,9 @@ pub mod format;
 pub mod loudnorm;
 pub mod mp3_ogg;
 pub mod pipeline;
+pub mod pro_effects;
 pub mod raw;
+pub mod spectrogram;
 pub mod stream;
 pub mod wav;
 
@@ -39,6 +41,8 @@ pub use error::{CoreError, Result};
 pub use format::{AudioFormat, AudioMetadata, Encoding, Endianness, FileFormat, FileFormatOptions};
 pub use loudnorm::{measure_loudness, LoudnessReport, LoudnormEffect};
 pub use pipeline::AudioBuffer;
+pub use pro_effects::{CompandEffect, DcshiftEffect, DitherEffect};
+pub use spectrogram::{encode_png_rgb, fft_radix2, SpectrogramEffect};
 pub use stream::{
     try_stream_wav_to_wav, StreamChain, WavStreamReader, WavStreamWriter, STREAM_CHUNK_FRAMES,
 };

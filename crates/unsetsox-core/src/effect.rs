@@ -492,8 +492,18 @@ pub fn build_effect(name: &str, args: &[String]) -> Result<Box<dyn Effect>> {
         "silence" => Ok(Box::new(crate::dsp::SilenceEffect::from_args(args)?)),
         "rate" => Ok(Box::new(crate::dsp::RateEffect::from_args(args)?)),
         "loudnorm" => Ok(Box::new(crate::loudnorm::LoudnormEffect::from_args(args)?)),
+        "dcshift" => Ok(Box::new(crate::pro_effects::DcshiftEffect::from_args(
+            args,
+        )?)),
+        "dither" => Ok(Box::new(crate::pro_effects::DitherEffect::from_args(args)?)),
+        "compand" => Ok(Box::new(crate::pro_effects::CompandEffect::from_args(
+            args,
+        )?)),
+        "spectrogram" => Ok(Box::new(crate::spectrogram::SpectrogramEffect::from_args(
+            args,
+        )?)),
         other => Err(CoreError::Unsupported(format!(
-            "unsupported effect '{other}' (out of scope for v0.2)"
+            "unsupported effect '{other}'"
         ))),
     }
 }
