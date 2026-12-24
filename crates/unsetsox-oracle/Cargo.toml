@@ -1,9 +1,9 @@
 [package]
 name = "unsetsox-oracle"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 rust-version = "1.85"
-license = "MIT OR Apache-2.0"
+license = "MIT"
 authors = ["Quillon Holden (UnsetLab)"]
 description = "Differential oracle and RFC 9639 compliance test harness for unsetsox"
 repository = "https://github.com/rc0900989-rgb/unsetsox"

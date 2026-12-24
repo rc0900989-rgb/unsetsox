@@ -170,21 +170,21 @@ dependencies = [
 
 [[package]]
 name = "unsetsox"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "unsetsox-core",
 ]
 
 [[package]]
 name = "unsetsox-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "symphonia",
 ]
 
 [[package]]
 name = "unsetsox-oracle"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "unsetsox-core",
 ]
