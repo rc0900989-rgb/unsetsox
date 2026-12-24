@@ -37,6 +37,7 @@ unsetsox -t wav - -t wav - gain -3 < in.wav > out.wav
 - **Differential suite vs `SoX v14.4.2`**: **1,085 / 1,085 (100.00%, `GREEN`)** passed (M1+M2 `1,040/1,040`, M3 DSP + MP3/OGG + negative encode `25/25`, M4 CVE `19/19`, M4 stdin/stdout pipe `1/1`). On MP3 decode, `unsetsox` matches `soxi -s` (`49,536` frames) and overlapping `sox` audio at `126.58 dB` SNR (`0.00000 dB` RMS/peak diff), while intentionally not replicating `libmad`'s dropped final 1,152-sample EOF frame (`PLAN.md` §2.2).
 - **1,000-file batch benchmark (Linux release vs `sox v14.4.2`)**: `unsetsox` **1.54s (647.7 files/s, 4.62 MiB Peak RSS)** vs `sox` **2.05s (488.1 files/s, 4.62 MiB Peak RSS)** — **1.33x faster**.
 - **CVE crash-free regression (`corpus/cve/`)**: **19 / 19 PASS** (0 panics, bounded memory, clean non-zero exits; includes 3 real malformed WAV/AIFF reproducers that trigger `SIGFPE` crashes on `SoX v14.4.2` while `unsetsox` exits cleanly with code `2`).
+- **Formal verification ([`KANI_REPORT.md`](KANI_REPORT.md))**: **10 / 10 Kani proof harnesses verified** (`Kani 0.69.0` / `CBMC 6.11.0`, **4,163 checks, 0 failures**) proving 0 panic, 0 integer overflow, 0 div-by-zero, and 0 out-of-bounds access across WAV/AIFF/FLAC header parsers, `AudioFormat`, and PCM quantization.
 
 ## Benchmarks
 

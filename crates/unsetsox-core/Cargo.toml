@@ -7,3 +7,6 @@ authors = ["UnsetLab"]
 
 [dependencies]
 symphonia = { version = "=0.5.5", default-features = false, features = ["mp3", "ogg", "vorbis"] }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

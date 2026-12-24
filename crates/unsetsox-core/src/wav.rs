@@ -545,3 +545,54 @@ pub fn encode_wav(path: &Path, buffer: &AudioBuffer, opts: &FileFormatOptions) -
     }
     Ok(())
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[allow(dead_code)]
+    fn stub_format(_args: std::fmt::Arguments<'_>) -> String {
+        String::new()
+    }
+
+    #[kani::proof]
+    #[kani::stub(std::fmt::format, stub_format)]
+    fn verify_wav_parse_fmt_16b_arbitrary() {
+        let buf: [u8; 16] = kani::any();
+        if let Ok(fmt) = parse_fmt_chunk(&buf) {
+            assert!(fmt.channels >= 1 && fmt.channels <= crate::format::MAX_CHANNELS);
+            assert!(fmt.sample_rate >= 1 && fmt.sample_rate <= crate::format::MAX_SAMPLE_RATE);
+            assert!(
+                fmt.bits_per_sample > 0
+                    && fmt.bits_per_sample <= 64
+                    && fmt.bits_per_sample % 8 == 0
+            );
+            assert!(fmt.block_align > 0);
+            assert_eq!(
+                u32::from(fmt.block_align),
+                fmt.channels * u32::from(fmt.bits_per_sample / 8)
+            );
+        }
+    }
+
+    #[kani::proof]
+    #[kani::stub(std::fmt::format, stub_format)]
+    fn verify_wav_parse_fmt_40b_extensible_arbitrary() {
+        let buf: [u8; 40] = kani::any();
+        if let Ok(fmt) = parse_fmt_chunk(&buf) {
+            assert!(fmt.channels >= 1 && fmt.channels <= crate::format::MAX_CHANNELS);
+            assert!(fmt.sample_rate >= 1 && fmt.sample_rate <= crate::format::MAX_SAMPLE_RATE);
+            assert!(fmt.block_align > 0);
+            assert!(fmt.precision_bits <= u32::from(fmt.bits_per_sample));
+        }
+    }
+
+    #[kani::proof]
+    #[kani::stub(std::fmt::format, stub_format)]
+    fn verify_wav_parse_fmt_truncated_arbitrary() {
+        let buf: [u8; 15] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= 15);
+        assert!(parse_fmt_chunk(&buf[..len]).is_err());
+    }
+}

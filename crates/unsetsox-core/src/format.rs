@@ -160,3 +160,27 @@ pub struct AudioMetadata {
     pub endianness: Option<Endianness>,
     pub annotations: Vec<(String, String)>,
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[allow(dead_code)]
+    fn stub_format(_args: std::fmt::Arguments<'_>) -> String {
+        String::new()
+    }
+
+    #[kani::proof]
+    #[kani::stub(std::fmt::format, stub_format)]
+    fn verify_audio_format_bounds() {
+        let sr: u32 = kani::any();
+        let ch: u32 = kani::any();
+        if let Ok(fmt) = AudioFormat::try_new(sr, ch) {
+            assert!(fmt.sample_rate >= 1 && fmt.sample_rate <= MAX_SAMPLE_RATE);
+            assert!(fmt.channels >= 1 && fmt.channels <= MAX_CHANNELS);
+            // Guarantees channels * bytes_per_sample (up to 64 * 8 = 512) never overflows u16.
+            let max_align = fmt.channels.checked_mul(8);
+            assert!(matches!(max_align, Some(a) if a > 0 && a <= u32::from(u16::MAX)));
+        }
+    }
+}

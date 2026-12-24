@@ -123,3 +123,26 @@ pub fn signed_pcm_to_f64(value: i32, bits: u32) -> f64 {
         }
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[allow(dead_code)]
+    fn stub_format(_args: std::fmt::Arguments<'_>) -> String {
+        String::new()
+    }
+
+    #[kani::proof]
+    #[kani::stub(std::fmt::format, stub_format)]
+    fn verify_pcm_quantization_bounds() {
+        let sample: f64 = kani::any();
+        let bits: u32 = kani::any();
+        let q = f64_to_signed_pcm(sample, bits);
+        let back = signed_pcm_to_f64(q, bits);
+        if sample.is_finite() && (bits == 8 || bits == 16 || bits == 24 || bits == 32) {
+            assert!(back.is_finite());
+            assert!(back >= -1.0 && back <= 1.0);
+        }
+    }
+}

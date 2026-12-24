@@ -196,8 +196,20 @@ impl<'a> BitReader<'a> {
         }
     }
 
+    fn read_byte(&mut self) -> Result<u8> {
+        if self.bit_pos == 0 {
+            let &byte = self.data.get(self.byte_pos).ok_or_else(|| {
+                CoreError::InvalidInput("unexpected EOF in FLAC bitstream".to_string())
+            })?;
+            self.byte_pos += 1;
+            Ok(byte)
+        } else {
+            Ok(self.read_u64(8)? as u8)
+        }
+    }
+
     fn read_utf8_u64(&mut self) -> Result<u64> {
-        let first = self.read_u64(8)? as u8;
+        let first = self.read_byte()?;
         if (first & 0x80) == 0 {
             return Ok(u64::from(first));
         }
@@ -219,7 +231,7 @@ impl<'a> BitReader<'a> {
             ));
         };
         for _ in 0..extra {
-            let cont = self.read_u64(8)? as u8;
+            let cont = self.read_byte()?;
             if (cont & 0xC0) != 0x80 {
                 return Err(CoreError::InvalidInput(
                     "invalid FLAC UTF-8 continuation".to_string(),
@@ -973,4 +985,45 @@ pub fn encode_flac(path: &Path, buffer: &AudioBuffer, opts: &FileFormatOptions) 
     let mut file = File::create(path)?;
     file.write_all(&file_bytes)?;
     Ok(())
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[allow(dead_code)]
+    fn stub_format(_args: std::fmt::Arguments<'_>) -> String {
+        String::new()
+    }
+
+    #[kani::proof]
+    #[kani::stub(std::fmt::format, stub_format)]
+    fn verify_flac_parse_streaminfo_arbitrary() {
+        let buf: [u8; 34] = kani::any();
+        if let Ok(info) = parse_streaminfo(&buf) {
+            assert!(info.sample_rate >= 1 && info.sample_rate <= crate::format::MAX_SAMPLE_RATE);
+            assert!(info.channels >= 1 && info.channels <= crate::format::MAX_CHANNELS);
+            assert!(info.bits_per_sample >= 4 && info.bits_per_sample <= 32);
+        }
+    }
+
+    #[kani::proof]
+    #[kani::stub(std::fmt::format, stub_format)]
+    fn verify_flac_parse_streaminfo_truncated() {
+        let buf: [u8; 33] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= 33);
+        assert!(parse_streaminfo(&buf[..len]).is_err());
+    }
+
+    #[kani::proof]
+    #[kani::stub(std::fmt::format, stub_format)]
+    #[kani::unwind(10)]
+    fn verify_flac_bitreader_utf8_arbitrary() {
+        let buf: [u8; 7] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= 7);
+        let mut reader = BitReader::new(&buf[..len]);
+        let _ = reader.read_utf8_u64();
+    }
 }

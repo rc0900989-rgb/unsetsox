@@ -13,7 +13,8 @@ use crate::pipeline::{f64_to_signed_pcm, signed_pcm_to_f64, AudioBuffer};
 
 const MAX_CHUNKS: usize = 4096;
 
-/// Decodes an 80-bit IEEE 754 extended floating-point sample rate (big-endian).
+/// Decodes an 80-bit IEEE 754 extended floating-point sample rate (big-endian)
+/// using exact, NaN-free integer arithmetic.
 fn decode_f80_be(bytes: &[u8; 10]) -> Result<u32> {
     let exp_raw = u16::from_be_bytes([bytes[0], bytes[1]]);
     let sign = exp_raw & 0x8000;
@@ -21,23 +22,35 @@ fn decode_f80_be(bytes: &[u8; 10]) -> Result<u32> {
     let mantissa = u64::from_be_bytes([
         bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7], bytes[8], bytes[9],
     ]);
-    if sign != 0 || exp == 0 || mantissa == 0 {
+    // Reject negative, zero, subnormal, infinity, and NaN (exp == 0x7FFF).
+    if sign != 0 || exp == 0 || exp == 0x7FFF || mantissa == 0 {
         return Err(CoreError::InvalidInput(
             "invalid AIFF 80-bit extended sample rate".to_string(),
         ));
     }
-    let shift = exp - 16383 - 63;
-    let val = if shift >= 0 {
-        (mantissa as f64) * 2.0_f64.powi(shift)
-    } else {
-        (mantissa as f64) / 2.0_f64.powi(-shift)
-    };
-    if !val.is_finite() || val <= 0.0 || val > f64::from(u32::MAX) {
+    let lz = mantissa.leading_zeros() as i32;
+    let norm_m = mantissa << lz;
+    let unbiased = (exp - lz) - 16383;
+    if !(-1..=31).contains(&unbiased) {
         return Err(CoreError::InvalidInput(
             "AIFF sample rate out of range".to_string(),
         ));
     }
-    Ok(val.round() as u32)
+    let rounded: u64 = if unbiased == -1 {
+        // Value is in [0.5, 1.0), rounds to 1 Hz.
+        1
+    } else {
+        let rshift = (63 - unbiased) as u32;
+        let int_part = norm_m >> rshift;
+        let half_bit = (norm_m >> (rshift - 1)) & 1;
+        int_part.saturating_add(half_bit)
+    };
+    if rounded == 0 || rounded > u64::from(u32::MAX) {
+        return Err(CoreError::InvalidInput(
+            "AIFF sample rate out of range".to_string(),
+        ));
+    }
+    Ok(rounded as u32)
 }
 
 /// Encodes an integer sample rate as 80-bit IEEE 754 extended float (big-endian).
@@ -423,4 +436,37 @@ pub fn encode_aiff(path: &Path, buffer: &AudioBuffer, opts: &FileFormatOptions) 
         file.write_all(&[0u8])?;
     }
     Ok(())
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[allow(dead_code)]
+    fn stub_format(_args: std::fmt::Arguments<'_>) -> String {
+        String::new()
+    }
+
+    #[kani::proof]
+    #[kani::stub(std::fmt::format, stub_format)]
+    fn verify_aiff_decode_f80_be_arbitrary() {
+        let bytes: [u8; 10] = kani::any();
+        if let Ok(sr) = decode_f80_be(&bytes) {
+            assert!(sr >= 1);
+        }
+    }
+
+    #[kani::proof]
+    #[kani::stub(std::fmt::format, stub_format)]
+    #[kani::unwind(66)]
+    fn verify_aiff_encode_f80_be_bounded() {
+        let rate: u32 = kani::any();
+        kani::assume(rate <= crate::format::MAX_SAMPLE_RATE);
+        let encoded = encode_f80_be(rate);
+        if rate == 0 {
+            assert_eq!(encoded, [0u8; 10]);
+        } else {
+            assert_eq!(decode_f80_be(&encoded).ok(), Some(rate));
+        }
+    }
 }
