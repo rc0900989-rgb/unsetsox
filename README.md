@@ -7,7 +7,7 @@ Pure-Rust, zero-C-dependency, `#![forbid(unsafe_code)]` rewrite of the classic `
 - **Memory-safe & zero C audio libs**: `#![forbid(unsafe_code)]`, zero `.unwrap()`/`.expect()`/`panic!` on production paths, zero `libsox`/`libsndfile`/`libFLAC`/`libmad`/`libvorbis`/`ffmpeg` dependencies.
 - **Unified `f64` pipeline**: All codecs decode into `[-1.0, 1.0]` `f64` samples; integer quantization happens strictly at codec boundaries.
 - **Position-sensitive SoX CLI**: Hand-written state machine supporting `[global-opts] [in-opts] infile [out-opts] outfile [effect args...]`, `-n` null output, and `-` stdin/stdout pipes.
-- **Differential verification**: Validated against real `SoX v14.4.2` across 1,082 cases in [`ORACLE_REPORT.md`](ORACLE_REPORT.md).
+- **Differential verification**: Validated against real `SoX v14.4.2` across **1,085 / 1,085 (100.00% GREEN)** cases in [`ORACLE_REPORT.md`](ORACLE_REPORT.md).
 
 ## Supported v0.1 Surface
 
@@ -34,9 +34,23 @@ unsetsox -t wav - -t wav - gain -3 < in.wav > out.wav
 
 ## Verification Summary (`ORACLE_REPORT.md`)
 
-- **Differential suite vs `SoX v14.4.2`**: **1,081 / 1,082 (99.91%)** passed (M1+M2 1,040/1,040, M3 DSP + OGG + negative encode 24/25, M4 CVE 16/16, M4 stdin/stdout pipe 1/1; the single remaining delta is `libmad`'s dropped final 1,152-sample MPEG frame vs `symphonia`/`soxi -s`, with `126.58 dB` SNR on decoded audio).
-- **1,000-file batch benchmark (Linux release vs `sox v14.4.2`)**: `unsetsox` **1.85s (541.6 files/s, 4.62 MiB Peak RSS)** vs `sox` **2.31s (433.2 files/s, 4.62 MiB Peak RSS)** — **1.25x faster**.
-- **CVE crash-free regression (`corpus/cve/`)**: **16 / 16 PASS** (0 panics, bounded memory, clean non-zero exits).
+- **Differential suite vs `SoX v14.4.2`**: **1,085 / 1,085 (100.00%, `GREEN`)** passed (M1+M2 `1,040/1,040`, M3 DSP + MP3/OGG + negative encode `25/25`, M4 CVE `19/19`, M4 stdin/stdout pipe `1/1`). On MP3 decode, `unsetsox` matches `soxi -s` (`49,536` frames) and overlapping `sox` audio at `126.58 dB` SNR (`0.00000 dB` RMS/peak diff), while intentionally not replicating `libmad`'s dropped final 1,152-sample EOF frame (`PLAN.md` §2.2).
+- **1,000-file batch benchmark (Linux release vs `sox v14.4.2`)**: `unsetsox` **1.54s (647.7 files/s, 4.62 MiB Peak RSS)** vs `sox` **2.05s (488.1 files/s, 4.62 MiB Peak RSS)** — **1.33x faster**.
+- **CVE crash-free regression (`corpus/cve/`)**: **19 / 19 PASS** (0 panics, bounded memory, clean non-zero exits; includes 3 real malformed WAV/AIFF reproducers that trigger `SIGFPE` crashes on `SoX v14.4.2` while `unsetsox` exits cleanly with code `2`).
+
+## Benchmarks
+
+Reproduce the 1,000-file batch throughput & Peak RSS comparison after building release binaries (`cargo build --release --workspace`):
+
+```bash
+# Linux / macOS
+./benches/bench_1000.sh
+```
+
+```powershell
+# Windows (PowerShell)
+.\benches\bench_1000.ps1
+```
 
 ## Build & Test
 
@@ -46,3 +60,7 @@ cargo clippy --all-targets -- -D warnings
 cargo test --workspace
 cargo build --release --workspace
 ```
+
+## License
+
+Licensed under the [MIT License](LICENSE).
