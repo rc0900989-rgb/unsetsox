@@ -1,6 +1,6 @@
 [package]
 name = "unsetsox-py"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 rust-version = "1.85"
 license = "MIT"
@@ -14,4 +14,4 @@ crate-type = ["cdylib"]
 
 [dependencies]
 unsetsox-core = { path = "../unsetsox-core" }
-pyo3 = { version = "0.23", features = ["extension-module"] }
+pyo3 = { version = "0.23", features = ["extension-module", "abi3-py39"] }

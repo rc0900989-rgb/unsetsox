@@ -1,3 +1,4 @@
+import io
 import math
 import struct
 import wave
@@ -5,6 +6,30 @@ from pathlib import Path
 
 import pytest
 import unsetsox
+
+
+def _make_sine_wav_bytes(
+    sr: int = 48000,
+    channels: int = 2,
+    secs: float = 1.5,
+    freq: float = 1000.0,
+    rms_db: float = -23.0,
+) -> bytes:
+    rms_amp = 10.0 ** (rms_db / 20.0)
+    peak = min(0.9999, rms_amp * math.sqrt(2.0))
+    n = int(sr * secs)
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as w:
+        w.setnchannels(channels)
+        w.setsampwidth(2)
+        w.setframerate(sr)
+        frames = bytearray()
+        for i in range(n):
+            v = int(round(peak * math.sin(2.0 * math.pi * freq * i / sr) * 32767.0))
+            for _ in range(channels):
+                frames.extend(struct.pack("<h", v))
+        w.writeframes(bytes(frames))
+    return buf.getvalue()
 
 
 def _write_sine_wav(
@@ -15,19 +40,7 @@ def _write_sine_wav(
     freq: float = 1000.0,
     rms_db: float = -23.0,
 ) -> None:
-    rms_amp = 10.0 ** (rms_db / 20.0)
-    peak = min(0.9999, rms_amp * math.sqrt(2.0))
-    n = int(sr * secs)
-    with wave.open(str(path), "wb") as w:
-        w.setnchannels(channels)
-        w.setsampwidth(2)
-        w.setframerate(sr)
-        frames = bytearray()
-        for i in range(n):
-            v = int(round(peak * math.sin(2.0 * math.pi * freq * i / sr) * 32767.0))
-            for _ in range(channels):
-                frames.extend(struct.pack("<h", v))
-        w.writeframes(bytes(frames))
+    path.write_bytes(_make_sine_wav_bytes(sr=sr, channels=channels, secs=secs, freq=freq, rms_db=rms_db))
 
 
 def test_info_returns_metadata_dict(tmp_path: Path) -> None:
@@ -96,3 +109,35 @@ def test_loudnorm_measure_and_normalize(tmp_path: Path) -> None:
     assert out_wav.exists()
     assert abs(res["output_lufs"] - (-14.0)) < 0.15
     assert res["output_true_peak_dbtp"] <= -0.95
+
+
+def test_info_bytes_and_process_bytes() -> None:
+    raw_wav = _make_sine_wav_bytes(sr=48000, channels=2, secs=0.5, freq=440.0, rms_db=-12.0)
+
+    meta = unsetsox.info_bytes(raw_wav)
+    assert meta["format"] == "wav"
+    assert meta["sample_rate"] == 48000
+    assert meta["channels"] == 2
+    assert meta["samples"] == 24000
+
+    # Zero-temp-file in-memory processing with flat token list -> FLAC bytes
+    out_flac = unsetsox.process_bytes(
+        raw_wav,
+        effects=["vol", "0.5", "reverse"],
+        out_format="flac",
+    )
+    assert isinstance(out_flac, bytes)
+    assert out_flac[:4] == b"fLaC"
+    flac_meta = unsetsox.info_bytes(out_flac)
+    assert flac_meta["format"] == "flac"
+    assert flac_meta["samples"] == 24000
+
+    # Space-separated effect strings + speed/tempo/pitch
+    fast_wav = unsetsox.process_bytes(raw_wav, effects=["speed 2.0"], out_format="wav")
+    assert unsetsox.info_bytes(fast_wav)["samples"] == 12000
+
+    tempo_wav = unsetsox.process_bytes(raw_wav, effects=["tempo 2.0"], out_format="wav")
+    assert unsetsox.info_bytes(tempo_wav)["samples"] == 12000
+
+    pitch_wav = unsetsox.process_bytes(raw_wav, effects=["pitch 1200"], out_format="wav")
+    assert abs(unsetsox.info_bytes(pitch_wav)["samples"] - 24000) <= 4

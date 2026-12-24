@@ -502,6 +502,13 @@ pub fn build_effect(name: &str, args: &[String]) -> Result<Box<dyn Effect>> {
         "spectrogram" => Ok(Box::new(crate::spectrogram::SpectrogramEffect::from_args(
             args,
         )?)),
+        "reverse" => Ok(Box::new(crate::time_effects::ReverseEffect::from_args(
+            args,
+        )?)),
+        "vol" => Ok(Box::new(crate::time_effects::VolEffect::from_args(args)?)),
+        "speed" => Ok(Box::new(crate::time_effects::SpeedEffect::from_args(args)?)),
+        "tempo" => Ok(Box::new(crate::time_effects::TempoEffect::from_args(args)?)),
+        "pitch" => Ok(Box::new(crate::time_effects::PitchEffect::from_args(args)?)),
         other => Err(CoreError::Unsupported(format!(
             "unsupported effect '{other}'"
         ))),

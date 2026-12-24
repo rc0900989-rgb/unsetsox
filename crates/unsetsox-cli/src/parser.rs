@@ -70,8 +70,11 @@ const KNOWN_EFFECTS: &[&str] = &[
     "dither",
     "dcshift",
     "compand",
+    "speed",
     "tempo",
     "pitch",
+    "reverse",
+    "vol",
     "bend",
     "ladspa",
 ];

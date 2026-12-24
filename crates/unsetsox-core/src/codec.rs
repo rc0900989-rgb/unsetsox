@@ -4,15 +4,27 @@ use std::fs::File;
 use std::io::Read;
 use std::path::Path;
 
-use crate::aiff::{decode_aiff, encode_aiff, inspect_aiff};
+use crate::aiff::{
+    decode_aiff, decode_aiff_bytes, encode_aiff, encode_aiff_bytes, inspect_aiff,
+    inspect_aiff_bytes,
+};
 use crate::atomic::write_atomic_with;
 use crate::error::{CoreError, Result};
-use crate::flac::{decode_flac, encode_flac, inspect_flac};
+use crate::flac::{
+    decode_flac, decode_flac_bytes, encode_flac, encode_flac_bytes, inspect_flac,
+    inspect_flac_bytes,
+};
 use crate::format::{AudioMetadata, FileFormat, FileFormatOptions};
-use crate::mp3_ogg::{decode_mp3_or_ogg, inspect_mp3_or_ogg};
+use crate::mp3_ogg::{
+    decode_mp3_or_ogg, decode_mp3_or_ogg_bytes, inspect_mp3_or_ogg, inspect_mp3_or_ogg_bytes,
+};
 use crate::pipeline::AudioBuffer;
-use crate::raw::{decode_raw, encode_raw, inspect_raw};
-use crate::wav::{decode_wav, encode_wav, inspect_wav};
+use crate::raw::{
+    decode_raw, decode_raw_bytes, encode_raw, encode_raw_bytes, inspect_raw, inspect_raw_bytes,
+};
+use crate::wav::{
+    decode_wav, decode_wav_bytes, encode_wav, encode_wav_bytes, inspect_wav, inspect_wav_bytes,
+};
 
 /// Sniffs container/codec format from the first up to 12 header bytes.
 ///
@@ -102,6 +114,19 @@ pub fn resolve_input_format(path: &Path, opts: &FileFormatOptions) -> Result<Fil
     resolve_format(path, opts)
 }
 
+/// Resolves an in-memory byte slice's format: explicit `-t` first, then magic-byte sniffing.
+pub fn resolve_bytes_format(data: &[u8], opts: &FileFormatOptions) -> Result<FileFormat> {
+    if let Some(fmt) = opts.file_format {
+        return Ok(fmt);
+    }
+    if let Some(fmt) = sniff_magic_bytes(data) {
+        return Ok(fmt);
+    }
+    Err(CoreError::InvalidInput(
+        "cannot determine format for in-memory audio bytes (specify -t)".to_string(),
+    ))
+}
+
 /// Inspects metadata for any supported format (WAV/RF64, FLAC, AIFF, RAW, MP3, OGG, M4A).
 pub fn inspect_file(path: &Path, opts: &FileFormatOptions) -> Result<AudioMetadata> {
     let fmt = resolve_input_format(path, opts)?;
@@ -114,6 +139,18 @@ pub fn inspect_file(path: &Path, opts: &FileFormatOptions) -> Result<AudioMetada
     }
 }
 
+/// Inspects metadata for an in-memory audio byte slice with zero temporary files.
+pub fn inspect_bytes(data: &[u8], opts: &FileFormatOptions) -> Result<AudioMetadata> {
+    let fmt = resolve_bytes_format(data, opts)?;
+    match fmt {
+        FileFormat::Wav => inspect_wav_bytes(data),
+        FileFormat::Flac => inspect_flac_bytes(data),
+        FileFormat::Aiff => inspect_aiff_bytes(data),
+        FileFormat::Raw => inspect_raw_bytes(data, opts),
+        FileFormat::Mp3 | FileFormat::Ogg | FileFormat::M4a => inspect_mp3_or_ogg_bytes(data, fmt),
+    }
+}
+
 /// Decodes any supported format into the unified `f64` pipeline buffer.
 pub fn decode_file(path: &Path, opts: &FileFormatOptions) -> Result<(AudioMetadata, AudioBuffer)> {
     let fmt = resolve_input_format(path, opts)?;
@@ -123,6 +160,18 @@ pub fn decode_file(path: &Path, opts: &FileFormatOptions) -> Result<(AudioMetada
         FileFormat::Aiff => decode_aiff(path),
         FileFormat::Raw => decode_raw(path, opts),
         FileFormat::Mp3 | FileFormat::Ogg | FileFormat::M4a => decode_mp3_or_ogg(path, fmt),
+    }
+}
+
+/// Decodes an in-memory audio byte slice with zero temporary files.
+pub fn decode_bytes(data: &[u8], opts: &FileFormatOptions) -> Result<(AudioMetadata, AudioBuffer)> {
+    let fmt = resolve_bytes_format(data, opts)?;
+    match fmt {
+        FileFormat::Wav => decode_wav_bytes(data),
+        FileFormat::Flac => decode_flac_bytes(data),
+        FileFormat::Aiff => decode_aiff_bytes(data),
+        FileFormat::Raw => decode_raw_bytes(data, opts),
+        FileFormat::Mp3 | FileFormat::Ogg | FileFormat::M4a => decode_mp3_or_ogg_bytes(data, fmt),
     }
 }
 
@@ -144,4 +193,22 @@ pub fn encode_file(path: &Path, buffer: &AudioBuffer, opts: &FileFormatOptions) 
             format!("{fmt:?} encode is not supported (read-only decoder)"),
         )),
     })
+}
+
+/// Encodes an `AudioBuffer` into an in-memory byte vector with zero temporary files.
+pub fn encode_bytes(buffer: &AudioBuffer, opts: &FileFormatOptions) -> Result<Vec<u8>> {
+    let fmt = opts.file_format.ok_or_else(|| {
+        CoreError::InvalidInput(
+            "in-memory encode requires an explicit output format (-t)".to_string(),
+        )
+    })?;
+    match fmt {
+        FileFormat::Wav => encode_wav_bytes(buffer, opts),
+        FileFormat::Flac => encode_flac_bytes(buffer, opts),
+        FileFormat::Aiff => encode_aiff_bytes(buffer, opts),
+        FileFormat::Raw => encode_raw_bytes(buffer, opts),
+        FileFormat::Mp3 | FileFormat::Ogg | FileFormat::M4a => Err(CoreError::Unsupported(
+            format!("{fmt:?} encode is not supported (read-only decoder)"),
+        )),
+    }
 }

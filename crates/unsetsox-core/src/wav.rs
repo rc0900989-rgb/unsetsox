@@ -299,7 +299,12 @@ fn parse_list_info_chunk(payload: &[u8], out: &mut Vec<(String, String)>) {
     }
 }
 
-fn read_bounded_chunk(file: &mut File, size: u64, limit: u64, label: &str) -> Result<Vec<u8>> {
+fn read_bounded_chunk<R: Read>(
+    file: &mut R,
+    size: u64,
+    limit: u64,
+    label: &str,
+) -> Result<Vec<u8>> {
     if size > limit {
         return Err(CoreError::LimitExceeded(format!(
             "WAV {label} chunk too large ({size} bytes, limit {limit})"
@@ -321,8 +326,8 @@ fn read_bounded_chunk(file: &mut File, size: u64, limit: u64, label: &str) -> Re
     Ok(payload)
 }
 
-pub(crate) fn parse_wav_layout(file: &mut File) -> Result<WavLayout> {
-    let file_size = file.metadata()?.len();
+pub(crate) fn parse_wav_layout<R: Read + Seek>(file: &mut R) -> Result<WavLayout> {
+    let file_size = file.seek(SeekFrom::End(0))?;
     if file_size < 12 {
         return Err(CoreError::InvalidInput(format!(
             "WAV file too small ({file_size} bytes, minimum RIFF header is 12)"
@@ -484,10 +489,27 @@ pub fn inspect_wav(path: &Path) -> Result<AudioMetadata> {
     Ok(parse_wav_layout(&mut file)?.meta)
 }
 
+/// Inspects an in-memory WAV/RF64 byte slice with strict bounds checks.
+pub fn inspect_wav_bytes(bytes: &[u8]) -> Result<AudioMetadata> {
+    let mut cursor = std::io::Cursor::new(bytes);
+    Ok(parse_wav_layout(&mut cursor)?.meta)
+}
+
 /// Decodes a WAV file into the unified `f64` pipeline buffer.
 pub fn decode_wav(path: &Path) -> Result<(AudioMetadata, AudioBuffer)> {
     let mut file = File::open(path)?;
-    let layout = parse_wav_layout(&mut file)?;
+    decode_wav_reader(&mut file)
+}
+
+/// Decodes an in-memory WAV/RF64 byte slice into the unified `f64` pipeline buffer.
+pub fn decode_wav_bytes(bytes: &[u8]) -> Result<(AudioMetadata, AudioBuffer)> {
+    let mut cursor = std::io::Cursor::new(bytes);
+    decode_wav_reader(&mut cursor)
+}
+
+/// Decodes a WAV/RF64 stream from any `Read + Seek` source.
+pub fn decode_wav_reader<R: Read + Seek>(file: &mut R) -> Result<(AudioMetadata, AudioBuffer)> {
+    let layout = parse_wav_layout(file)?;
     let fmt = layout.fmt;
     let bps = u32::from(fmt.bits_per_sample);
     let bytes_per_sample = (bps / 8) as usize;
@@ -507,7 +529,7 @@ pub fn decode_wav(path: &Path) -> Result<(AudioMetadata, AudioBuffer)> {
     let mut raw = Vec::new();
     raw.try_reserve_exact(usable_bytes)
         .map_err(|e| CoreError::LimitExceeded(format!("WAV buffer alloc failed: {e}")))?;
-    Read::by_ref(&mut file)
+    Read::by_ref(file)
         .take(usable_bytes as u64)
         .read_to_end(&mut raw)?;
     if raw.len() != usable_bytes {
@@ -579,11 +601,19 @@ pub fn decode_wav(path: &Path) -> Result<(AudioMetadata, AudioBuffer)> {
 /// Encodes an `AudioBuffer` into a WAV file (16/24/32-bit PCM or 32/64-bit IEEE float),
 /// automatically switching to RF64 (`RF64`/`ds64`) when the payload exceeds the 4 GiB RIFF limit.
 pub fn encode_wav(path: &Path, buffer: &AudioBuffer, opts: &FileFormatOptions) -> Result<()> {
-    encode_wav_inner(path, buffer, opts, false)
+    let mut file = File::create(path)?;
+    encode_wav_inner(&mut file, buffer, opts, false)
 }
 
-fn encode_wav_inner(
-    path: &Path,
+/// Encodes an `AudioBuffer` into an in-memory WAV byte buffer.
+pub fn encode_wav_bytes(buffer: &AudioBuffer, opts: &FileFormatOptions) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    encode_wav_inner(&mut out, buffer, opts, false)?;
+    Ok(out)
+}
+
+fn encode_wav_inner<W: Write>(
+    file: &mut W,
     buffer: &AudioBuffer,
     opts: &FileFormatOptions,
     force_rf64: bool,
@@ -619,7 +649,6 @@ fn encode_wav_inner(
         .saturating_add(list_len);
     let use_rf64 = force_rf64 || std_riff_size > u64::from(u32::MAX);
 
-    let mut file = File::create(path)?;
     if use_rf64 {
         // RF64 header (12) + ds64 chunk (8 + 28 = 36) + fmt (24) + data header (8) + payload + pad + LIST
         let rf64_riff_size = 4u64
@@ -720,7 +749,8 @@ fn encode_wav_inner(
 
 /// Encodes an `AudioBuffer` explicitly as an RF64 (`RF64`/`ds64`) WAV container.
 pub fn encode_wav_rf64(path: &Path, buffer: &AudioBuffer, opts: &FileFormatOptions) -> Result<()> {
-    encode_wav_inner(path, buffer, opts, true)
+    let mut file = File::create(path)?;
+    encode_wav_inner(&mut file, buffer, opts, true)
 }
 
 #[cfg(kani)]

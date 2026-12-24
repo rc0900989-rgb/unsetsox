@@ -34,8 +34,17 @@ fn resolve_raw_opts(opts: &FileFormatOptions) -> Result<(u32, u32, u32, Encoding
 
 /// Inspects a headerless RAW file using required explicit format options.
 pub fn inspect_raw(path: &Path, opts: &FileFormatOptions) -> Result<AudioMetadata> {
-    let (sr, ch, bps, enc, endian) = resolve_raw_opts(opts)?;
     let file_size = File::open(path)?.metadata()?.len();
+    inspect_raw_len(file_size, opts)
+}
+
+/// Inspects an in-memory headerless RAW byte slice using required explicit format options.
+pub fn inspect_raw_bytes(bytes: &[u8], opts: &FileFormatOptions) -> Result<AudioMetadata> {
+    inspect_raw_len(bytes.len() as u64, opts)
+}
+
+fn inspect_raw_len(file_size: u64, opts: &FileFormatOptions) -> Result<AudioMetadata> {
+    let (sr, ch, bps, enc, endian) = resolve_raw_opts(opts)?;
     let frame_bytes = u64::from(ch) * u64::from(bps / 8);
     if frame_bytes == 0 || file_size % frame_bytes != 0 {
         return Err(CoreError::InvalidInput(format!(
@@ -61,6 +70,21 @@ pub fn inspect_raw(path: &Path, opts: &FileFormatOptions) -> Result<AudioMetadat
 /// Decodes a headerless RAW file into the unified `f64` pipeline buffer.
 pub fn decode_raw(path: &Path, opts: &FileFormatOptions) -> Result<(AudioMetadata, AudioBuffer)> {
     let meta = inspect_raw(path, opts)?;
+    let mut raw = Vec::new();
+    let byte_len = usize::try_from(meta.file_size)
+        .map_err(|_| CoreError::LimitExceeded("RAW file too large".to_string()))?;
+    raw.try_reserve_exact(byte_len)
+        .map_err(|e| CoreError::LimitExceeded(format!("RAW alloc failed: {e}")))?;
+    File::open(path)?.read_to_end(&mut raw)?;
+    decode_raw_bytes(&raw, opts)
+}
+
+/// Decodes an in-memory headerless RAW byte slice into the unified `f64` pipeline buffer.
+pub fn decode_raw_bytes(
+    raw: &[u8],
+    opts: &FileFormatOptions,
+) -> Result<(AudioMetadata, AudioBuffer)> {
+    let meta = inspect_raw_bytes(raw, opts)?;
     let bps = meta.bits_per_sample;
     let bytes_per_sample = (bps / 8) as usize;
     let total_samples = usize::try_from(meta.file_size / (bytes_per_sample as u64))
@@ -70,13 +94,6 @@ pub fn decode_raw(path: &Path, opts: &FileFormatOptions) -> Result<(AudioMetadat
             "RAW has {total_samples} samples, exceeding limit {MAX_BUFFER_SAMPLES}"
         )));
     }
-    let mut raw = Vec::new();
-    let byte_len = usize::try_from(meta.file_size)
-        .map_err(|_| CoreError::LimitExceeded("RAW file too large".to_string()))?;
-    raw.try_reserve_exact(byte_len)
-        .map_err(|e| CoreError::LimitExceeded(format!("RAW alloc failed: {e}")))?;
-    File::open(path)?.read_to_end(&mut raw)?;
-
     let endian = meta.endianness.unwrap_or(Endianness::Little);
     let mut samples = Vec::new();
     samples
@@ -85,12 +102,12 @@ pub fn decode_raw(path: &Path, opts: &FileFormatOptions) -> Result<(AudioMetadat
 
     match (meta.encoding, bps, endian) {
         (Encoding::UnsignedInteger, 8, _) => {
-            for &b in &raw {
+            for &b in raw {
                 samples.push((f64::from(b) - 128.0) / 128.0);
             }
         }
         (Encoding::SignedInteger, 8, _) => {
-            for &b in &raw {
+            for &b in raw {
                 samples.push(f64::from(b as i8) / 128.0);
             }
         }
@@ -164,6 +181,14 @@ pub fn decode_raw(path: &Path, opts: &FileFormatOptions) -> Result<(AudioMetadat
 
 /// Encodes an `AudioBuffer` as a headerless RAW PCM file.
 pub fn encode_raw(path: &Path, buffer: &AudioBuffer, opts: &FileFormatOptions) -> Result<()> {
+    let out = encode_raw_bytes(buffer, opts)?;
+    let mut file = File::create(path)?;
+    file.write_all(&out)?;
+    Ok(())
+}
+
+/// Encodes an `AudioBuffer` into an in-memory headerless RAW PCM byte buffer.
+pub fn encode_raw_bytes(buffer: &AudioBuffer, opts: &FileFormatOptions) -> Result<Vec<u8>> {
     let bps = opts.bits_per_sample.unwrap_or(16);
     let enc = opts.encoding.unwrap_or(match bps {
         8 => Encoding::UnsignedInteger,
@@ -241,7 +266,5 @@ pub fn encode_raw(path: &Path, buffer: &AudioBuffer, opts: &FileFormatOptions) -
         }
     }
 
-    let mut file = File::create(path)?;
-    file.write_all(&out)?;
-    Ok(())
+    Ok(out)
 }

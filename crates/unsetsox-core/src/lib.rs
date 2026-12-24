@@ -28,12 +28,14 @@ pub mod pro_effects;
 pub mod raw;
 pub mod spectrogram;
 pub mod stream;
+pub mod time_effects;
 pub mod wav;
 
 pub use atomic::write_atomic_with;
 pub use codec::{
-    decode_file, encode_file, inspect_file, resolve_format, resolve_input_format,
-    sniff_file_format, sniff_magic_bytes,
+    decode_bytes, decode_file, encode_bytes, encode_file, inspect_bytes, inspect_file,
+    resolve_bytes_format, resolve_format, resolve_input_format, sniff_file_format,
+    sniff_magic_bytes,
 };
 pub use combine::{combine_buffers, CombineMode};
 pub use effect::{build_effect, Effect, EffectChain};
@@ -46,4 +48,5 @@ pub use spectrogram::{encode_png_rgb, fft_radix2, SpectrogramEffect};
 pub use stream::{
     try_stream_wav_to_wav, StreamChain, WavStreamReader, WavStreamWriter, STREAM_CHUNK_FRAMES,
 };
+pub use time_effects::{PitchEffect, ReverseEffect, SpeedEffect, TempoEffect, VolEffect};
 pub use wav::{encode_wav_rf64, inspect_wav};

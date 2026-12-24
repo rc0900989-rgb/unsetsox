@@ -649,10 +649,21 @@ fn decode_subframe(br: &mut BitReader<'_>, block_size: usize, mut bps: u8) -> Re
     Ok(samples)
 }
 
+/// Inspects an in-memory FLAC byte slice.
+pub fn inspect_flac_bytes(bytes: &[u8]) -> Result<AudioMetadata> {
+    let (meta, _, _) = parse_flac_metadata(bytes)?;
+    Ok(meta)
+}
+
 /// Decodes a FLAC file into the unified `f64` pipeline buffer.
 pub fn decode_flac(path: &Path) -> Result<(AudioMetadata, AudioBuffer)> {
     let bytes = read_flac_bytes(path)?;
-    let (meta, si, audio_start) = parse_flac_metadata(&bytes)?;
+    decode_flac_bytes(&bytes)
+}
+
+/// Decodes an in-memory FLAC byte slice into the unified `f64` pipeline buffer.
+pub fn decode_flac_bytes(bytes: &[u8]) -> Result<(AudioMetadata, AudioBuffer)> {
+    let (meta, si, audio_start) = parse_flac_metadata(bytes)?;
     let mut br = BitReader::new(&bytes[audio_start..]);
     let mut out_samples = Vec::new();
     let expected_total = usize::try_from(si.total_frames.saturating_mul(u64::from(si.channels)))
@@ -879,6 +890,14 @@ fn encode_subframe(bw: &mut BitWriter, samples: &[i64], bps: u8) {
 
 /// Encodes an `AudioBuffer` into a valid, lossless, libFLAC-compatible FLAC file.
 pub fn encode_flac(path: &Path, buffer: &AudioBuffer, opts: &FileFormatOptions) -> Result<()> {
+    let file_bytes = encode_flac_bytes(buffer, opts)?;
+    let mut file = File::create(path)?;
+    file.write_all(&file_bytes)?;
+    Ok(())
+}
+
+/// Encodes an `AudioBuffer` into an in-memory lossless FLAC byte buffer.
+pub fn encode_flac_bytes(buffer: &AudioBuffer, opts: &FileFormatOptions) -> Result<Vec<u8>> {
     let bits = opts.bits_per_sample.unwrap_or(16);
     if bits != 16 && bits != 24 {
         return Err(CoreError::Unsupported(format!(
@@ -1020,9 +1039,7 @@ pub fn encode_flac(path: &Path, buffer: &AudioBuffer, opts: &FileFormatOptions) 
         frame_index += 1;
     }
 
-    let mut file = File::create(path)?;
-    file.write_all(&file_bytes)?;
-    Ok(())
+    Ok(file_bytes)
 }
 
 #[cfg(kani)]

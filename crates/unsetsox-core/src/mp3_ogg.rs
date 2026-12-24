@@ -20,18 +20,20 @@ use crate::error::{CoreError, Result};
 use crate::format::{AudioFormat, AudioMetadata, Encoding, FileFormat, MAX_BUFFER_SAMPLES};
 use crate::pipeline::AudioBuffer;
 
-fn open_probed(
-    path: &Path,
-    expected_fmt: FileFormat,
-) -> Result<(
+type ProbedStream = (
     Box<dyn symphonia::core::formats::FormatReader>,
     u32,
     CodecParameters,
     u64,
-)> {
-    let file = File::open(path)?;
-    let file_size = file.metadata()?.len();
-    let mss = MediaSourceStream::new(Box::new(file), Default::default());
+);
+
+fn open_probed_source(
+    source: Box<dyn symphonia::core::io::MediaSource>,
+    file_size: u64,
+    label: &str,
+    expected_fmt: FileFormat,
+) -> Result<ProbedStream> {
+    let mss = MediaSourceStream::new(source, Default::default());
 
     let mut hint = Hint::new();
     match expected_fmt {
@@ -57,9 +59,7 @@ fn open_probed(
             },
             &MetadataOptions::default(),
         )
-        .map_err(|e| {
-            CoreError::InvalidInput(format!("failed to probe '{}': {e}", path.display()))
-        })?;
+        .map_err(|e| CoreError::InvalidInput(format!("failed to probe '{label}': {e}")))?;
 
     let format = probed.format;
     let track = format
@@ -73,14 +73,25 @@ fn open_probed(
         CODEC_TYPE_MP3 | CODEC_TYPE_VORBIS | CODEC_TYPE_AAC | CODEC_TYPE_ALAC => {}
         other => {
             return Err(CoreError::Unsupported(format!(
-                "unsupported codec type {:?} in '{}'",
-                other,
-                path.display()
+                "unsupported codec type {other:?} in '{label}'"
             )));
         }
     }
 
     Ok((format, track_id, codec_params, file_size))
+}
+
+fn open_probed(path: &Path, expected_fmt: FileFormat) -> Result<ProbedStream> {
+    let file = File::open(path)?;
+    let file_size = file.metadata()?.len();
+    let label = path.display().to_string();
+    open_probed_source(Box::new(file), file_size, &label, expected_fmt)
+}
+
+fn open_probed_bytes(bytes: &[u8], expected_fmt: FileFormat) -> Result<ProbedStream> {
+    let file_size = bytes.len() as u64;
+    let cursor = std::io::Cursor::new(bytes.to_vec());
+    open_probed_source(Box::new(cursor), file_size, "<memory>", expected_fmt)
 }
 
 fn build_metadata(
@@ -143,7 +154,18 @@ fn build_metadata(
 /// Inspects metadata for an MP3, OGG (Vorbis), or M4A (AAC/ALAC) file without failing
 /// when container headers omit channel layout or frame counts.
 pub fn inspect_mp3_or_ogg(path: &Path, expected_fmt: FileFormat) -> Result<AudioMetadata> {
-    let (format, track_id, codec_params, file_size) = open_probed(path, expected_fmt)?;
+    let probed = open_probed(path, expected_fmt)?;
+    inspect_probed(probed, expected_fmt)
+}
+
+/// Inspects metadata for an in-memory MP3, OGG (Vorbis), or M4A (AAC/ALAC) byte slice.
+pub fn inspect_mp3_or_ogg_bytes(bytes: &[u8], expected_fmt: FileFormat) -> Result<AudioMetadata> {
+    let probed = open_probed_bytes(bytes, expected_fmt)?;
+    inspect_probed(probed, expected_fmt)
+}
+
+fn inspect_probed(probed: ProbedStream, expected_fmt: FileFormat) -> Result<AudioMetadata> {
+    let (format, track_id, codec_params, file_size) = probed;
     let mut resolved_sr = codec_params.sample_rate;
     let mut resolved_ch = codec_params.channels.map(|c| c.count() as u32);
     let need_frame_count = codec_params.n_frames.is_none();
@@ -210,7 +232,24 @@ pub fn decode_mp3_or_ogg(
     path: &Path,
     expected_fmt: FileFormat,
 ) -> Result<(AudioMetadata, AudioBuffer)> {
-    let (mut format, track_id, codec_params, file_size) = open_probed(path, expected_fmt)?;
+    let probed = open_probed(path, expected_fmt)?;
+    decode_probed(probed, expected_fmt)
+}
+
+/// Decodes an in-memory MP3, OGG (Vorbis), or M4A (AAC/ALAC) byte slice.
+pub fn decode_mp3_or_ogg_bytes(
+    bytes: &[u8],
+    expected_fmt: FileFormat,
+) -> Result<(AudioMetadata, AudioBuffer)> {
+    let probed = open_probed_bytes(bytes, expected_fmt)?;
+    decode_probed(probed, expected_fmt)
+}
+
+fn decode_probed(
+    probed: ProbedStream,
+    expected_fmt: FileFormat,
+) -> Result<(AudioMetadata, AudioBuffer)> {
+    let (mut format, track_id, codec_params, file_size) = probed;
     let mut resolved_sr = codec_params.sample_rate;
     let mut resolved_ch = codec_params.channels.map(|c| c.count() as u32);
     if let (Some(sr), Some(ch)) = (resolved_sr, resolved_ch) {

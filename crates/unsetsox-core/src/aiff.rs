@@ -81,8 +81,8 @@ struct AiffLayout {
     little_endian: bool,
 }
 
-fn parse_aiff_layout(file: &mut File) -> Result<AiffLayout> {
-    let file_size = file.metadata()?.len();
+fn parse_aiff_layout<R: Read + Seek>(file: &mut R) -> Result<AiffLayout> {
+    let file_size = file.seek(SeekFrom::End(0))?;
     if file_size < 12 {
         return Err(CoreError::InvalidInput(format!(
             "AIFF file too small ({file_size} bytes)"
@@ -275,10 +275,27 @@ pub fn inspect_aiff(path: &Path) -> Result<AudioMetadata> {
     Ok(parse_aiff_layout(&mut file)?.meta)
 }
 
+/// Inspects an in-memory AIFF/AIFC byte slice.
+pub fn inspect_aiff_bytes(bytes: &[u8]) -> Result<AudioMetadata> {
+    let mut cursor = std::io::Cursor::new(bytes);
+    Ok(parse_aiff_layout(&mut cursor)?.meta)
+}
+
 /// Decodes an AIFF/AIFC file into the unified `f64` pipeline buffer.
 pub fn decode_aiff(path: &Path) -> Result<(AudioMetadata, AudioBuffer)> {
     let mut file = File::open(path)?;
-    let layout = parse_aiff_layout(&mut file)?;
+    decode_aiff_reader(&mut file)
+}
+
+/// Decodes an in-memory AIFF/AIFC byte slice into the unified `f64` pipeline buffer.
+pub fn decode_aiff_bytes(bytes: &[u8]) -> Result<(AudioMetadata, AudioBuffer)> {
+    let mut cursor = std::io::Cursor::new(bytes);
+    decode_aiff_reader(&mut cursor)
+}
+
+/// Decodes an AIFF/AIFC stream from any `Read + Seek` source.
+pub fn decode_aiff_reader<R: Read + Seek>(file: &mut R) -> Result<(AudioMetadata, AudioBuffer)> {
+    let layout = parse_aiff_layout(file)?;
     let bps = layout.meta.bits_per_sample;
     let ch = layout.meta.channels;
     let bytes_per_sample = (bps / 8) as u64;
@@ -303,7 +320,7 @@ pub fn decode_aiff(path: &Path) -> Result<(AudioMetadata, AudioBuffer)> {
     raw.try_reserve_exact(payload_bytes)
         .map_err(|e| CoreError::LimitExceeded(format!("AIFF alloc failed: {e}")))?;
     file.seek(SeekFrom::Start(layout.ssnd_data_offset))?;
-    Read::by_ref(&mut file)
+    Read::by_ref(file)
         .take(payload_bytes_u64)
         .read_to_end(&mut raw)?;
     if raw.len() != payload_bytes {
@@ -384,6 +401,22 @@ pub fn decode_aiff(path: &Path) -> Result<(AudioMetadata, AudioBuffer)> {
 
 /// Encodes an `AudioBuffer` as standard big-endian signed-PCM AIFF (16/24/32-bit).
 pub fn encode_aiff(path: &Path, buffer: &AudioBuffer, opts: &FileFormatOptions) -> Result<()> {
+    let mut file = File::create(path)?;
+    encode_aiff_writer(&mut file, buffer, opts)
+}
+
+/// Encodes an `AudioBuffer` into an in-memory AIFF byte buffer.
+pub fn encode_aiff_bytes(buffer: &AudioBuffer, opts: &FileFormatOptions) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    encode_aiff_writer(&mut out, buffer, opts)?;
+    Ok(out)
+}
+
+fn encode_aiff_writer<W: Write>(
+    file: &mut W,
+    buffer: &AudioBuffer,
+    opts: &FileFormatOptions,
+) -> Result<()> {
     let bits = opts.bits_per_sample.unwrap_or(16);
     if bits != 16 && bits != 24 && bits != 32 {
         return Err(CoreError::Unsupported(format!(
@@ -415,7 +448,6 @@ pub fn encode_aiff(path: &Path, buffer: &AudioBuffer, opts: &FileFormatOptions) 
         .saturating_add(8 + ssnd_size + pad)
         .saturating_add(extra_total);
 
-    let mut file = File::create(path)?;
     file.write_all(b"FORM")?;
     file.write_all(&form_size.to_be_bytes())?;
     file.write_all(b"AIFF")?;

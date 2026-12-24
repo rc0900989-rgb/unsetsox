@@ -26,6 +26,12 @@ jobs:
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             archive: zip
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            archive: tar.gz
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+            archive: tar.gz
 
     steps:
       - uses: actions/checkout@v4
@@ -102,25 +108,31 @@ jobs:
             dist/*.zip
 
   publish:
-    name: Generate SHA256SUMS & Publish Release
+    name: Generate SHA256SUMS (All 4 Platforms) & Publish Release
     needs: build
     runs-on: ubuntu-latest
     if: startsWith(github.ref, 'refs/tags/v')
     steps:
       - uses: actions/checkout@v4
 
-      - name: Download all release archives
+      - name: Download all 4 platform release archives
         uses: actions/download-artifact@v4
         with:
+          pattern: release-*
           path: dist
           merge-multiple: true
 
-      - name: Generate SHA256SUMS.txt
+      - name: Generate and verify SHA256SUMS.txt (all 4 targets)
         run: |
           set -euo pipefail
           cd dist
           sha256sum unsetsox-*.tar.gz unsetsox-*.zip | sort -k2 > SHA256SUMS.txt
           cat SHA256SUMS.txt
+          COUNT="$(wc -l < SHA256SUMS.txt | tr -d ' ')"
+          if [ "${COUNT}" -ne 4 ]; then
+            echo "ERROR: expected 4 platform archives in SHA256SUMS.txt, got ${COUNT}" >&2
+            exit 1
+          fi
 
       - name: Create or update GitHub Release
         env:
@@ -167,87 +179,95 @@ jobs:
             cargo publish -p unsetsox --locked
           fi
 
-  publish-pypi:
-    name: Publish to PyPI
-    needs: publish
-    runs-on: ubuntu-latest
-    if: startsWith(github.ref, 'refs/tags/v')
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Check for crates/unsetsox-py and PyPI token
-        id: check
-        env:
-          PYPI_API_TOKEN: ${{ secrets.PYPI_API_TOKEN }}
-        run: |
-          if [ -f crates/unsetsox-py/Cargo.toml ] && [ -n "${PYPI_API_TOKEN:-}" ]; then
-            echo "ready=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "ready=false" >> "$GITHUB_OUTPUT"
-            echo "Skipping PyPI publish (missing crates/unsetsox-py or PYPI_API_TOKEN secret)."
-          fi
-
-      - name: Build and publish Python package via maturin
-        if: steps.check.outputs.ready == 'true'
-        uses: PyO3/maturin-action@v1
-        env:
-          MATURIN_PYPI_TOKEN: ${{ secrets.PYPI_API_TOKEN }}
-        with:
-          command: publish
-          args: --manifest-path crates/unsetsox-py/Cargo.toml --no-sdist --skip-existing
-          manylinux: auto
-
-  build-macos:
-    name: Build macOS (${{ matrix.target }})
-    needs: publish
+  build-wheels:
+    name: Build PyPI Wheel (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
-    continue-on-error: true
-    timeout-minutes: 20
     if: startsWith(github.ref, 'refs/tags/v')
     strategy:
       fail-fast: false
       matrix:
         include:
-          - os: macos-15-intel
-            target: x86_64-apple-darwin
+          - os: ubuntu-latest
+            target: x86_64
+            manylinux: auto
+          - os: windows-latest
+            target: x64
+            manylinux: ""
           - os: macos-latest
-            target: aarch64-apple-darwin
+            target: aarch64
+            manylinux: ""
+          - os: macos-15-intel
+            target: x86_64
+            manylinux: ""
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v5
         with:
-          targets: ${{ matrix.target }}
+          python-version: "3.11"
 
-      - name: Cache Cargo registry and target
-        uses: Swatinem/rust-cache@v2
+      - name: Build abi3-py39 wheel (Linux manylinux)
+        if: runner.os == 'Linux'
+        uses: PyO3/maturin-action@v1
         with:
-          key: release-${{ matrix.target }}
+          target: ${{ matrix.target }}
+          args: --release --manifest-path crates/unsetsox-py/Cargo.toml --out dist-wheels
+          manylinux: ${{ matrix.manylinux }}
 
-      - name: Build deterministic release binaries (macOS)
-        shell: bash
-        run: |
-          set -euo pipefail
-          CARGO_H="${CARGO_HOME:-$HOME/.cargo}"
-          RUSTUP_H="${RUSTUP_HOME:-$HOME/.rustup}"
-          SYSROOT="$(rustc --print sysroot)"
-          SOURCE_DATE_EPOCH=1735000000 \
-          CARGO_INCREMENTAL=0 \
-          RUSTFLAGS="--remap-path-prefix=${PWD}=/unsetsox --remap-path-prefix=${CARGO_H}=/cargo --remap-path-prefix=${RUSTUP_H}=/rustup --remap-path-prefix=${SYSROOT}=/sysroot -C debuginfo=0 -C strip=symbols -C codegen-units=1" \
-          cargo build --release --locked --bins --target "${{ matrix.target }}"
+      - name: Build abi3-py39 wheel (Windows / macOS)
+        if: runner.os != 'Linux'
+        uses: PyO3/maturin-action@v1
+        with:
+          target: ${{ matrix.target }}
+          args: --release --manifest-path crates/unsetsox-py/Cargo.toml --out dist-wheels
 
-      - name: Package and attach archive to GitHub Release
+      - name: Upload wheel artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: pypi-wheel-${{ runner.os }}-${{ matrix.target }}
+          path: dist-wheels/*.whl
+
+  build-sdist:
+    name: Build PyPI Source Distribution (sdist)
+    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/v')
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build sdist
+        uses: PyO3/maturin-action@v1
+        with:
+          command: sdist
+          args: --manifest-path crates/unsetsox-py/Cargo.toml --out dist-sdist
+
+      - name: Upload sdist artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: pypi-sdist
+          path: dist-sdist/*.tar.gz
+
+  publish-pypi:
+    name: Publish Wheels & sdist to PyPI
+    needs: [publish, build-wheels, build-sdist]
+    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/v')
+    steps:
+      - name: Download all wheels and sdist
+        uses: actions/download-artifact@v4
+        with:
+          pattern: pypi-*
+          path: dist-pypi
+          merge-multiple: true
+
+      - name: Verify 4 platform wheels + sdist and upload to PyPI
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        shell: bash
+          MATURIN_PYPI_TOKEN: ${{ secrets.PYPI_API_TOKEN }}
         run: |
           set -euo pipefail
-          TAG="${GITHUB_REF_NAME}"
-          PKG="unsetsox-${TAG}-${{ matrix.target }}"
-          mkdir -p "dist/${PKG}"
-          cp "target/${{ matrix.target }}/release/unsetsox" "dist/${PKG}/"
-          cp "target/${{ matrix.target }}/release/unsetsoxi" "dist/${PKG}/"
-          cp LICENSE README.md "dist/${PKG}/"
-          tar -C dist -czf "dist/${PKG}.tar.gz" "${PKG}"
-          gh release upload "${TAG}" "dist/${PKG}.tar.gz" --clobber
+          ls -la dist-pypi
+          if [ -z "${MATURIN_PYPI_TOKEN:-}" ]; then
+            echo "PYPI_API_TOKEN not configured; skipping PyPI upload."
+            exit 0
+          fi
+          python3 -m pip install --upgrade pip maturin
+          maturin upload --skip-existing dist-pypi/*

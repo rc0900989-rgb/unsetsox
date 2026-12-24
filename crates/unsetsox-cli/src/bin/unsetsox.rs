@@ -1,43 +1,22 @@
 #![forbid(unsafe_code)]
 
 use std::env;
-use std::fs::{self, File};
+use std::fs;
 use std::io::{self, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::Instant;
 
 use unsetsox::parser::{parse_batch_args, parse_sox_args, BatchCommand};
 use unsetsox_core::{
-    build_effect, combine_buffers, decode_file, encode_file, try_stream_wav_to_wav, EffectChain,
-    FileFormat, FileFormatOptions,
+    build_effect, combine_buffers, decode_bytes, decode_file, encode_bytes, encode_file,
+    try_stream_wav_to_wav, EffectChain, FileFormat, FileFormatOptions,
 };
 
-/// Maximum bytes accepted from stdin to keep memory/disk bounded on untrusted pipes (256 MiB).
+/// Maximum bytes accepted from stdin to keep memory bounded on untrusted pipes (256 MiB).
 const MAX_STDIN_BYTES: u64 = 256 * 1024 * 1024;
-
-fn unique_pipe_temp(tag: &str) -> PathBuf {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    env::temp_dir().join(format!(
-        "unsetsox_pipe_{tag}_{}_{nanos}.tmp",
-        std::process::id()
-    ))
-}
-
-struct TempGuard(Option<PathBuf>);
-
-impl Drop for TempGuard {
-    fn drop(&mut self) {
-        if let Some(p) = self.0.take() {
-            let _ = fs::remove_file(p);
-        }
-    }
-}
 
 enum CliOutcome {
     Ok,
@@ -268,26 +247,22 @@ fn run() -> Result<CliOutcome, String> {
         }
     }
 
-    let mut in_guards: Vec<TempGuard> = Vec::new();
     let mut decoded_buffers = Vec::with_capacity(cmd.inputs.len());
     let mut first_meta = None;
     for input in &cmd.inputs {
-        let effective_in = if input.path.as_os_str() == "-" {
-            let tmp_in = unique_pipe_temp("in");
-            in_guards.push(TempGuard(Some(tmp_in.clone())));
-            let mut f =
-                File::create(&tmp_in).map_err(|e| format!("stdin temp create failed: {e}"))?;
+        let (meta, buf) = if input.path.as_os_str() == "-" {
+            let mut raw = Vec::new();
             let mut limited = io::stdin().take(MAX_STDIN_BYTES + 1);
-            let copied =
-                io::copy(&mut limited, &mut f).map_err(|e| format!("failed reading stdin: {e}"))?;
-            if copied > MAX_STDIN_BYTES {
+            limited
+                .read_to_end(&mut raw)
+                .map_err(|e| format!("failed reading stdin: {e}"))?;
+            if (raw.len() as u64) > MAX_STDIN_BYTES {
                 return Err(format!("stdin exceeds {MAX_STDIN_BYTES} byte safety limit"));
             }
-            tmp_in
+            decode_bytes(&raw, &input.opts).map_err(|e| e.to_string())?
         } else {
-            input.path.clone()
+            decode_file(&input.path, &input.opts).map_err(|e| e.to_string())?
         };
-        let (meta, buf) = decode_file(&effective_in, &input.opts).map_err(|e| e.to_string())?;
         if first_meta.is_none() {
             first_meta = Some(meta);
         }
@@ -333,13 +308,10 @@ fn run() -> Result<CliOutcome, String> {
         if out_opts.file_format.is_none() {
             return Err("writing to stdout ('-') requires an explicit -t <format>".to_string());
         }
-        let tmp_out = unique_pipe_temp("out");
-        let _out_guard = TempGuard(Some(tmp_out.clone()));
-        encode_file(&tmp_out, &processed, &out_opts).map_err(|e| e.to_string())?;
-        let mut f = File::open(&tmp_out).map_err(|e| format!("stdout temp read failed: {e}"))?;
+        let out_bytes = encode_bytes(&processed, &out_opts).map_err(|e| e.to_string())?;
         let stdout = io::stdout();
         let mut handle = stdout.lock();
-        if let Err(e) = io::copy(&mut f, &mut handle) {
+        if let Err(e) = handle.write_all(&out_bytes) {
             if e.kind() == ErrorKind::BrokenPipe {
                 return Ok(CliOutcome::BrokenPipe);
             }
