@@ -824,22 +824,38 @@ const MAX_EXACT_PHASES: u64 = 1024;
 const INTERP_PHASES: usize = 1024;
 
 impl PolyphaseResampler {
-    /// Builds a linear-phase Kaiser-windowed sinc polyphase filter bank.
+    /// Builds a linear-phase Kaiser-windowed sinc polyphase filter bank (default `-h` quality).
     pub fn new(in_rate: u32, out_rate: u32) -> Result<Self> {
+        Self::new_with_quality(in_rate, out_rate, false)
+    }
+
+    /// Builds a linear-phase Kaiser-windowed sinc polyphase filter bank.
+    ///
+    /// When `very_high` (`-v`) is true, uses Kaiser `beta = 17.5` and extended tap
+    /// span for mastering-grade >= 150 dB stopband attenuation and < 0.001 dB ripple.
+    pub fn new_with_quality(in_rate: u32, out_rate: u32, very_high: bool) -> Result<Self> {
         let _ = AudioFormat::try_new(in_rate, 1)?;
         let _ = AudioFormat::try_new(out_rate, 1)?;
 
         let ratio = f64::from(out_rate) / f64::from(in_rate);
-        // Linear-phase Kaiser-windowed sinc matching SoX default -h quality
-        // (bw = 0.95 => -6 dB point at (1 + 0.95)/2 = 0.975 of Nyquist)
+        // Linear-phase Kaiser-windowed sinc matching SoX -h / -v quality
         let cutoff = 0.9565_f64.min(ratio * 0.9565);
-        let half_taps = if ratio < 1.0 {
-            (128.0 / ratio).ceil().min(512.0) as usize
+        let (half_taps, beta) = if very_high {
+            let ht = if ratio < 1.0 {
+                (224.0 / ratio).ceil().min(896.0) as usize
+            } else {
+                160usize
+            };
+            (ht, 17.5_f64)
         } else {
-            96usize
+            let ht = if ratio < 1.0 {
+                (128.0 / ratio).ceil().min(512.0) as usize
+            } else {
+                96usize
+            };
+            (ht, 13.0_f64)
         };
         let num_taps = half_taps * 2 + 1;
-        let beta = 13.0_f64;
         let i0_beta = bessel_i0(beta);
 
         let g = gcd_u64(u64::from(in_rate), u64::from(out_rate));
@@ -1062,14 +1078,18 @@ impl PolyphaseResampler {
 
 pub struct RateEffect {
     target_rate: u32,
+    very_high: bool,
 }
 
 impl RateEffect {
     pub fn from_args(args: &[String]) -> Result<Self> {
         let mut rate_arg: Option<&str> = None;
+        let mut very_high = false;
         for a in args {
             if a.starts_with('-') {
-                // accept quality/phase override flags (-q, -l, -m, -h, -v, -L, -I, -M, -s)
+                if a == "-v" {
+                    very_high = true;
+                }
                 continue;
             }
             rate_arg = Some(a.as_str());
@@ -1082,6 +1102,7 @@ impl RateEffect {
         let _ = AudioFormat::try_new(target, 1)?;
         Ok(Self {
             target_rate: target,
+            very_high,
         })
     }
 }
@@ -1107,7 +1128,11 @@ impl Effect for RateEffect {
             return AudioBuffer::try_zeros(out_fmt, 0);
         }
 
-        let resampler = PolyphaseResampler::new(in_fmt.sample_rate, self.target_rate)?;
+        let resampler = PolyphaseResampler::new_with_quality(
+            in_fmt.sample_rate,
+            self.target_rate,
+            self.very_high,
+        )?;
         let out_frames = resampler.output_frames(in_frames);
         let mut out = AudioBuffer::try_zeros(out_fmt, out_frames)?;
         resampler.process_into(input.samples(), ch, out.samples_mut())?;
