@@ -205,6 +205,7 @@ fn truncated_byte_offset_eio_sweep_across_all_codecs() {
                 bits_per_sample: Some(16),
                 encoding: Some(Encoding::SignedInteger),
                 endianness: Some(Endianness::Little),
+                ..FileFormatOptions::default()
             },
         ),
     ];
@@ -356,6 +357,7 @@ fn dsp_effects_and_codec_variants_comprehensive_branch_exercise() {
                 bits_per_sample: Some(24),
                 encoding: Some(Encoding::SignedInteger),
                 endianness: Some(Endianness::Big),
+                ..FileFormatOptions::default()
             },
         ),
         (
@@ -367,6 +369,7 @@ fn dsp_effects_and_codec_variants_comprehensive_branch_exercise() {
                 bits_per_sample: Some(32),
                 encoding: Some(Encoding::FloatingPoint),
                 endianness: Some(Endianness::Little),
+                ..FileFormatOptions::default()
             },
         ),
     ];

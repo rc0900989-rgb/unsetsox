@@ -114,7 +114,7 @@ jobs:
           echo "RFC 9639 faulty/: ${FAULTY_TOTAL} / ${FAULTY_TOTAL} SAFE (0 panics)"
 
   kani-formal-verification:
-    name: Kani Formal Verification (10 Proof Harnesses)
+    name: Kani Formal Verification (11 Proof Harnesses)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

@@ -255,7 +255,10 @@ pub fn format_summary(path: &Path, meta: &AudioMetadata) -> String {
 
     let enc_line = match meta.encoding {
         Encoding::Flac => format!("{}-bit FLAC", meta.bits_per_sample),
-        Encoding::Mp3 | Encoding::Vorbis => meta.encoding.as_soxi_name().to_string(),
+        Encoding::Alac => format!("{}-bit ALAC", meta.bits_per_sample),
+        Encoding::Mp3 | Encoding::Vorbis | Encoding::Aac => {
+            meta.encoding.as_soxi_name().to_string()
+        }
         other => format!("{}-bit {}", meta.bits_per_sample, other.as_soxi_name()),
     };
 

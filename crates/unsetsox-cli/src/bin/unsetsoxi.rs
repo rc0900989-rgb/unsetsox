@@ -5,5 +5,5 @@ use std::process::ExitCode;
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
-    unsetsox_cli::soxi::run(args)
+    unsetsox::soxi::run(args)
 }

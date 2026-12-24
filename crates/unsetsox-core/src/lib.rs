@@ -27,10 +27,13 @@ pub mod raw;
 pub mod wav;
 
 pub use atomic::write_atomic_with;
-pub use codec::{decode_file, encode_file, inspect_file, resolve_format};
+pub use codec::{
+    decode_file, encode_file, inspect_file, resolve_format, resolve_input_format,
+    sniff_file_format, sniff_magic_bytes,
+};
 pub use effect::{build_effect, Effect, EffectChain};
 pub use error::{CoreError, Result};
 pub use format::{AudioFormat, AudioMetadata, Encoding, Endianness, FileFormat, FileFormatOptions};
 pub use loudnorm::{measure_loudness, LoudnessReport, LoudnormEffect};
 pub use pipeline::AudioBuffer;
-pub use wav::inspect_wav;
+pub use wav::{encode_wav_rf64, inspect_wav};

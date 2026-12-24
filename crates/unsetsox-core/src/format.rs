@@ -9,7 +9,7 @@ pub const MAX_SAMPLE_RATE: u32 = 1_000_000;
 /// Maximum total `f64` samples allowed in a single in-memory buffer (~1 GiB).
 pub const MAX_BUFFER_SAMPLES: usize = 128 * 1024 * 1024;
 
-/// Supported v0.1 container/codec formats.
+/// Supported container/codec formats.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FileFormat {
     Wav,
@@ -18,6 +18,7 @@ pub enum FileFormat {
     Raw,
     Mp3,
     Ogg,
+    M4a,
 }
 
 impl FileFormat {
@@ -31,18 +32,20 @@ impl FileFormat {
             Self::Raw => "raw",
             Self::Mp3 => "mp3",
             Self::Ogg => "vorbis",
+            Self::M4a => "m4a",
         }
     }
 
     /// Parses a SoX `-t` format string.
     pub fn from_sox_name(name: &str) -> Result<Self> {
         match name.to_ascii_lowercase().as_str() {
-            "wav" | "wave" => Ok(Self::Wav),
+            "wav" | "wave" | "rf64" => Ok(Self::Wav),
             "flac" => Ok(Self::Flac),
             "aiff" | "aif" | "aifc" => Ok(Self::Aiff),
             "raw" | "s16" | "s24" | "s32" | "u8" | "f32" | "f64" => Ok(Self::Raw),
             "mp3" => Ok(Self::Mp3),
             "ogg" | "vorbis" | "oga" => Ok(Self::Ogg),
+            "m4a" | "mp4" | "aac" | "alac" => Ok(Self::M4a),
             other => Err(CoreError::Unsupported(format!(
                 "unsupported format type: '{other}'"
             ))),
@@ -52,12 +55,13 @@ impl FileFormat {
     /// Infers format from a file extension.
     pub fn from_extension(ext: &str) -> Option<Self> {
         match ext.to_ascii_lowercase().as_str() {
-            "wav" | "wave" => Some(Self::Wav),
+            "wav" | "wave" | "rf64" => Some(Self::Wav),
             "flac" => Some(Self::Flac),
             "aiff" | "aif" | "aifc" => Some(Self::Aiff),
             "raw" | "pcm" => Some(Self::Raw),
             "mp3" => Some(Self::Mp3),
             "ogg" | "oga" => Some(Self::Ogg),
+            "m4a" | "mp4" | "aac" => Some(Self::M4a),
             _ => None,
         }
     }
@@ -72,6 +76,8 @@ pub enum Encoding {
     Flac,
     Mp3,
     Vorbis,
+    Aac,
+    Alac,
 }
 
 impl Encoding {
@@ -85,6 +91,8 @@ impl Encoding {
             Self::Flac => "FLAC",
             Self::Mp3 => "MPEG audio (layer I, II or III)",
             Self::Vorbis => "Vorbis",
+            Self::Aac => "AAC",
+            Self::Alac => "ALAC",
         }
     }
 
@@ -144,6 +152,10 @@ pub struct FileFormatOptions {
     pub bits_per_sample: Option<u32>,
     pub encoding: Option<Encoding>,
     pub endianness: Option<Endianness>,
+    /// Key-value text annotations (WAV `LIST/INFO`, FLAC `VORBIS_COMMENT`) to preserve on encode.
+    pub metadata_annotations: Vec<(String, String)>,
+    /// Raw AIFF chunks (`MARK`, `INST`) to preserve losslessly on encode.
+    pub aiff_extra_chunks: Vec<([u8; 4], Vec<u8>)>,
 }
 
 /// File-level metadata matching the fields inspected by `soxi`.
@@ -159,6 +171,8 @@ pub struct AudioMetadata {
     pub encoding: Encoding,
     pub endianness: Option<Endianness>,
     pub annotations: Vec<(String, String)>,
+    /// Preserved AIFF loop/marker chunks (`MARK`, `INST`).
+    pub aiff_extra_chunks: Vec<([u8; 4], Vec<u8>)>,
 }
 
 #[cfg(kani)]

@@ -153,6 +153,61 @@ fn parse_fmt_chunk(payload: &[u8]) -> Result<WavFmt> {
     })
 }
 
+/// Parsed RF64 `ds64` chunk (EBU Tech 3306) for >4 GiB WAV containers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Rf64Ds64 {
+    pub(crate) riff_size: u64,
+    pub(crate) data_size: u64,
+    pub(crate) sample_count: u64,
+}
+
+fn read_u64_le(bytes: &[u8], offset: usize) -> Result<u64> {
+    let end = offset
+        .checked_add(8)
+        .ok_or_else(|| CoreError::InvalidInput("WAV u64 offset overflow".to_string()))?;
+    let slice = bytes
+        .get(offset..end)
+        .ok_or_else(|| CoreError::InvalidInput("truncated WAV ds64 field (u64)".to_string()))?;
+    Ok(u64::from_le_bytes([
+        slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
+    ]))
+}
+
+pub(crate) fn parse_ds64_chunk(payload: &[u8]) -> Result<Rf64Ds64> {
+    if payload.len() < 28 {
+        return Err(CoreError::InvalidInput(format!(
+            "RF64 ds64 chunk too short ({} bytes, expected >= 28)",
+            payload.len()
+        )));
+    }
+    let riff_size = read_u64_le(payload, 0)?;
+    let data_size = read_u64_le(payload, 8)?;
+    let sample_count = read_u64_le(payload, 16)?;
+    let table_len = read_u32_le(payload, 24)?;
+    let table_bytes = u64::from(table_len)
+        .checked_mul(12)
+        .ok_or_else(|| CoreError::InvalidInput("RF64 ds64 table size overflow".to_string()))?;
+    let min_len = 28u64
+        .checked_add(table_bytes)
+        .ok_or_else(|| CoreError::InvalidInput("RF64 ds64 total size overflow".to_string()))?;
+    if min_len > payload.len() as u64 {
+        return Err(CoreError::InvalidInput(format!(
+            "truncated RF64 ds64 table: needs {min_len} bytes, chunk has {}",
+            payload.len()
+        )));
+    }
+    if riff_size < 4 {
+        return Err(CoreError::InvalidInput(format!(
+            "invalid RF64 ds64 riff_size: {riff_size}"
+        )));
+    }
+    Ok(Rf64Ds64 {
+        riff_size,
+        data_size,
+        sample_count,
+    })
+}
+
 fn info_tag_to_soxi_key(tag: &[u8]) -> Option<&'static str> {
     match tag {
         b"INAM" => Some("Title"),
@@ -164,6 +219,54 @@ fn info_tag_to_soxi_key(tag: &[u8]) -> Option<&'static str> {
         b"ITRK" => Some("Tracknumber"),
         _ => None,
     }
+}
+
+fn soxi_key_to_info_tag(key: &str) -> Option<&'static [u8; 4]> {
+    match key.to_ascii_lowercase().as_str() {
+        "title" => Some(b"INAM"),
+        "artist" => Some(b"IART"),
+        "album" => Some(b"IPRD"),
+        "year" | "date" => Some(b"ICRD"),
+        "comment" | "description" => Some(b"ICMT"),
+        "genre" => Some(b"IGNR"),
+        "tracknumber" | "track" => Some(b"ITRK"),
+        _ => None,
+    }
+}
+
+fn build_list_info_chunk(annotations: &[(String, String)]) -> Vec<u8> {
+    let mut body = Vec::new();
+    for (k, v) in annotations {
+        if v.is_empty() {
+            continue;
+        }
+        let Some(tag) = soxi_key_to_info_tag(k) else {
+            continue;
+        };
+        let val_bytes = v.as_bytes();
+        let Ok(raw_len) = u32::try_from(val_bytes.len().saturating_add(1)) else {
+            continue;
+        };
+        body.extend_from_slice(tag);
+        body.extend_from_slice(&raw_len.to_le_bytes());
+        body.extend_from_slice(val_bytes);
+        body.push(0u8);
+        if (raw_len & 1) == 1 {
+            body.push(0u8);
+        }
+    }
+    if body.is_empty() {
+        return Vec::new();
+    }
+    let Ok(list_size) = u32::try_from(4usize.saturating_add(body.len())) else {
+        return Vec::new();
+    };
+    let mut chunk = Vec::with_capacity(12 + body.len());
+    chunk.extend_from_slice(b"LIST");
+    chunk.extend_from_slice(&list_size.to_le_bytes());
+    chunk.extend_from_slice(b"INFO");
+    chunk.extend_from_slice(&body);
+    chunk
 }
 
 fn parse_list_info_chunk(payload: &[u8], out: &mut Vec<(String, String)>) {
@@ -229,9 +332,10 @@ fn parse_wav_layout(file: &mut File) -> Result<WavLayout> {
     file.seek(SeekFrom::Start(0))?;
     let mut riff_header = [0u8; 12];
     file.read_exact(&mut riff_header)?;
-    if &riff_header[0..4] != b"RIFF" || &riff_header[8..12] != b"WAVE" {
+    let is_rf64 = &riff_header[0..4] == b"RF64";
+    if (&riff_header[0..4] != b"RIFF" && !is_rf64) || &riff_header[8..12] != b"WAVE" {
         return Err(CoreError::InvalidInput(
-            "missing RIFF/WAVE signature".to_string(),
+            "missing RIFF/RF64 WAVE signature".to_string(),
         ));
     }
 
@@ -241,20 +345,23 @@ fn parse_wav_layout(file: &mut File) -> Result<WavLayout> {
         riff_header[6],
         riff_header[7],
     ]));
-    if declared_riff_size < 4 {
-        return Err(CoreError::InvalidInput(format!(
-            "invalid RIFF chunk size: {declared_riff_size}"
-        )));
-    }
-    let expected_end = declared_riff_size
-        .checked_add(8)
-        .ok_or_else(|| CoreError::InvalidInput("RIFF size overflow".to_string()))?;
-    if expected_end > file_size {
-        return Err(CoreError::InvalidInput(format!(
-            "truncated WAV file: header declares {expected_end} bytes, file has {file_size}"
-        )));
+    if !is_rf64 {
+        if declared_riff_size < 4 {
+            return Err(CoreError::InvalidInput(format!(
+                "invalid RIFF chunk size: {declared_riff_size}"
+            )));
+        }
+        let expected_end = declared_riff_size
+            .checked_add(8)
+            .ok_or_else(|| CoreError::InvalidInput("RIFF size overflow".to_string()))?;
+        if expected_end > file_size {
+            return Err(CoreError::InvalidInput(format!(
+                "truncated WAV file: header declares {expected_end} bytes, file has {file_size}"
+            )));
+        }
     }
 
+    let mut ds64: Option<Rf64Ds64> = None;
     let mut fmt: Option<WavFmt> = None;
     let mut data_info: Option<(u64, u64)> = None;
     let mut annotations = Vec::new();
@@ -273,12 +380,22 @@ fn parse_wav_layout(file: &mut File) -> Result<WavLayout> {
         let mut chunk_hdr = [0u8; 8];
         file.read_exact(&mut chunk_hdr)?;
         let id = [chunk_hdr[0], chunk_hdr[1], chunk_hdr[2], chunk_hdr[3]];
-        let size = u64::from(u32::from_le_bytes([
+        let raw_size = u64::from(u32::from_le_bytes([
             chunk_hdr[4],
             chunk_hdr[5],
             chunk_hdr[6],
             chunk_hdr[7],
         ]));
+        let size = if is_rf64 && &id == b"data" && raw_size == u64::from(u32::MAX) {
+            ds64.ok_or_else(|| {
+                CoreError::InvalidInput(
+                    "RF64 'data' chunk requires preceding 'ds64' chunk".to_string(),
+                )
+            })?
+            .data_size
+        } else {
+            raw_size
+        };
         let payload_start = offset
             .checked_add(8)
             .ok_or_else(|| CoreError::InvalidInput("WAV chunk offset overflow".to_string()))?;
@@ -293,6 +410,20 @@ fn parse_wav_layout(file: &mut File) -> Result<WavLayout> {
         }
 
         match &id {
+            b"ds64" => {
+                let payload = read_bounded_chunk(file, size, MAX_META_CHUNK_BYTES, "ds64")?;
+                let parsed = parse_ds64_chunk(&payload)?;
+                let expected_end = parsed
+                    .riff_size
+                    .checked_add(8)
+                    .ok_or_else(|| CoreError::InvalidInput("RF64 size overflow".to_string()))?;
+                if expected_end > file_size {
+                    return Err(CoreError::InvalidInput(format!(
+                        "truncated RF64 WAV: ds64 declares {expected_end} bytes, file has {file_size}"
+                    )));
+                }
+                ds64 = Some(parsed);
+            }
             b"fmt " => {
                 let payload = read_bounded_chunk(file, size, MAX_META_CHUNK_BYTES, "fmt ")?;
                 fmt = Some(parse_fmt_chunk(&payload)?);
@@ -339,6 +470,7 @@ fn parse_wav_layout(file: &mut File) -> Result<WavLayout> {
             encoding: fmt.encoding,
             endianness: Some(Endianness::Little),
             annotations,
+            aiff_extra_chunks: Vec::new(),
         },
         data_offset,
         data_bytes,
@@ -444,8 +576,18 @@ pub fn decode_wav(path: &Path) -> Result<(AudioMetadata, AudioBuffer)> {
     Ok((layout.meta, buf))
 }
 
-/// Encodes an `AudioBuffer` into a WAV file (16/24/32-bit PCM or 32-bit IEEE float).
+/// Encodes an `AudioBuffer` into a WAV file (16/24/32-bit PCM or 32/64-bit IEEE float),
+/// automatically switching to RF64 (`RF64`/`ds64`) when the payload exceeds the 4 GiB RIFF limit.
 pub fn encode_wav(path: &Path, buffer: &AudioBuffer, opts: &FileFormatOptions) -> Result<()> {
+    encode_wav_inner(path, buffer, opts, false)
+}
+
+fn encode_wav_inner(
+    path: &Path,
+    buffer: &AudioBuffer,
+    opts: &FileFormatOptions,
+    force_rf64: bool,
+) -> Result<()> {
     let bits = opts.bits_per_sample.unwrap_or(16);
     let encoding = opts.encoding.unwrap_or(match bits {
         8 => Encoding::UnsignedInteger,
@@ -468,14 +610,40 @@ pub fn encode_wav(path: &Path, buffer: &AudioBuffer, opts: &FileFormatOptions) -
     let block_align = channels * (valid_bits / 8);
     let byte_rate = fmt.sample_rate * u32::from(block_align);
     let data_bytes_u64 = (buffer.samples().len() as u64) * u64::from(valid_bits / 8);
-    let data_bytes = u32::try_from(data_bytes_u64).map_err(|_| {
-        CoreError::LimitExceeded("WAV payload exceeds 4 GiB RIFF limit".to_string())
-    })?;
+    let data_pad = data_bytes_u64 & 1;
+    let list_chunk = build_list_info_chunk(&opts.metadata_annotations);
+    let list_len = list_chunk.len() as u64;
+    let std_riff_size = 36u64
+        .saturating_add(data_bytes_u64)
+        .saturating_add(data_pad)
+        .saturating_add(list_len);
+    let use_rf64 = force_rf64 || std_riff_size > u64::from(u32::MAX);
 
     let mut file = File::create(path)?;
-    file.write_all(b"RIFF")?;
-    file.write_all(&(36u32.saturating_add(data_bytes)).to_le_bytes())?;
-    file.write_all(b"WAVE")?;
+    if use_rf64 {
+        // RF64 header (12) + ds64 chunk (8 + 28 = 36) + fmt (24) + data header (8) + payload + pad + LIST
+        let rf64_riff_size = 4u64
+            .saturating_add(36)
+            .saturating_add(24)
+            .saturating_add(8)
+            .saturating_add(data_bytes_u64)
+            .saturating_add(data_pad)
+            .saturating_add(list_len);
+        file.write_all(b"RF64")?;
+        file.write_all(&u32::MAX.to_le_bytes())?;
+        file.write_all(b"WAVE")?;
+
+        file.write_all(b"ds64")?;
+        file.write_all(&28u32.to_le_bytes())?;
+        file.write_all(&rf64_riff_size.to_le_bytes())?;
+        file.write_all(&data_bytes_u64.to_le_bytes())?;
+        file.write_all(&(buffer.frames() as u64).to_le_bytes())?;
+        file.write_all(&0u32.to_le_bytes())?; // tableLength = 0
+    } else {
+        file.write_all(b"RIFF")?;
+        file.write_all(&(std_riff_size as u32).to_le_bytes())?;
+        file.write_all(b"WAVE")?;
+    }
 
     file.write_all(b"fmt ")?;
     file.write_all(&16u32.to_le_bytes())?;
@@ -487,10 +655,15 @@ pub fn encode_wav(path: &Path, buffer: &AudioBuffer, opts: &FileFormatOptions) -
     file.write_all(&valid_bits.to_le_bytes())?;
 
     file.write_all(b"data")?;
-    file.write_all(&data_bytes.to_le_bytes())?;
+    if use_rf64 {
+        file.write_all(&u32::MAX.to_le_bytes())?;
+    } else {
+        file.write_all(&(data_bytes_u64 as u32).to_le_bytes())?;
+    }
 
+    let byte_len = usize::try_from(data_bytes_u64)
+        .map_err(|_| CoreError::LimitExceeded("WAV payload exceeds usize".to_string()))?;
     let mut out = Vec::new();
-    let byte_len = data_bytes as usize;
     out.try_reserve_exact(byte_len)
         .map_err(|e| CoreError::LimitExceeded(format!("WAV encode buffer failed: {e}")))?;
 
@@ -536,10 +709,18 @@ pub fn encode_wav(path: &Path, buffer: &AudioBuffer, opts: &FileFormatOptions) -
     }
 
     file.write_all(&out)?;
-    if data_bytes & 1 == 1 {
+    if data_pad == 1 {
         file.write_all(&[0u8])?;
     }
+    if !list_chunk.is_empty() {
+        file.write_all(&list_chunk)?;
+    }
     Ok(())
+}
+
+/// Encodes an `AudioBuffer` explicitly as an RF64 (`RF64`/`ds64`) WAV container.
+pub fn encode_wav_rf64(path: &Path, buffer: &AudioBuffer, opts: &FileFormatOptions) -> Result<()> {
+    encode_wav_inner(path, buffer, opts, true)
 }
 
 #[cfg(kani)]
@@ -590,5 +771,17 @@ mod kani_proofs {
         let len: usize = kani::any();
         kani::assume(len <= 15);
         assert!(parse_fmt_chunk(&buf[..len]).is_err());
+    }
+
+    #[kani::proof]
+    #[kani::stub(std::fmt::format, stub_format)]
+    fn verify_wav_parse_ds64_arbitrary() {
+        let buf: [u8; 40] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= 40);
+        if let Ok(ds64) = parse_ds64_chunk(&buf[..len]) {
+            assert!(len >= 28);
+            assert!(ds64.riff_size >= 4);
+        }
     }
 }

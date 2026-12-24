@@ -462,6 +462,7 @@ fn parse_flac_metadata(bytes: &[u8]) -> Result<(AudioMetadata, StreamInfo, usize
         encoding: Encoding::Flac,
         endianness: None,
         annotations,
+        aiff_extra_chunks: Vec::new(),
     };
     Ok((meta, si, pos))
 }
@@ -908,11 +909,47 @@ pub fn encode_flac(path: &Path, buffer: &AudioBuffer, opts: &FileFormatOptions) 
     }
     let md5 = md5_digest(&md5_bytes);
 
+    let mut vorbis_block = Vec::new();
+    if !opts.metadata_annotations.is_empty() {
+        let vendor = b"unsetsox";
+        let mut body = Vec::new();
+        body.extend_from_slice(&(vendor.len() as u32).to_le_bytes());
+        body.extend_from_slice(vendor);
+        let valid_comments: Vec<String> = opts
+            .metadata_annotations
+            .iter()
+            .filter(|(k, v)| !k.is_empty() && !v.is_empty())
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect();
+        if let Ok(count) = u32::try_from(valid_comments.len()) {
+            if count > 0 {
+                body.extend_from_slice(&count.to_le_bytes());
+                for comment in &valid_comments {
+                    let bytes = comment.as_bytes();
+                    if let Ok(len) = u32::try_from(bytes.len()) {
+                        body.extend_from_slice(&len.to_le_bytes());
+                        body.extend_from_slice(bytes);
+                    }
+                }
+                if body.len() <= 0x00FF_FFFF {
+                    let blen = body.len() as u32;
+                    // Last metadata block (0x80) | VORBIS_COMMENT type (4) = 0x84
+                    vorbis_block.push(0x84);
+                    vorbis_block.push(((blen >> 16) & 0xFF) as u8);
+                    vorbis_block.push(((blen >> 8) & 0xFF) as u8);
+                    vorbis_block.push((blen & 0xFF) as u8);
+                    vorbis_block.extend_from_slice(&body);
+                }
+            }
+        }
+    }
+
     let mut file_bytes = Vec::new();
     file_bytes.extend_from_slice(b"fLaC");
 
-    // STREAMINFO (last metadata block = 0x80, length = 34)
-    file_bytes.extend_from_slice(&[0x80, 0x00, 0x00, 34]);
+    // STREAMINFO (0x80 if last block, 0x00 if VORBIS_COMMENT follows; length = 34)
+    let streaminfo_hdr = if vorbis_block.is_empty() { 0x80 } else { 0x00 };
+    file_bytes.extend_from_slice(&[streaminfo_hdr, 0x00, 0x00, 34]);
     let min_bs = if total_frames > 0 && total_frames < DEFAULT_BLOCK_SIZE {
         total_frames as u16
     } else {
@@ -934,6 +971,9 @@ pub fn encode_flac(path: &Path, buffer: &AudioBuffer, opts: &FileFormatOptions) 
     file_bytes.push(((bps_m1 & 0x0F) << 4) | (((tf >> 32) & 0x0F) as u8));
     file_bytes.extend_from_slice(&(tf as u32).to_be_bytes());
     file_bytes.extend_from_slice(&md5);
+    if !vorbis_block.is_empty() {
+        file_bytes.extend_from_slice(&vorbis_block);
+    }
 
     let mut frame_index = 0u64;
     let mut frame_start = 0usize;

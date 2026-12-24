@@ -111,6 +111,7 @@ fn parse_aiff_layout(file: &mut File) -> Result<AiffLayout> {
     let mut little_endian = false;
     let mut encoding = Encoding::SignedInteger;
     let mut ssnd_data_offset: Option<u64> = None;
+    let mut aiff_extra_chunks: Vec<([u8; 4], Vec<u8>)> = Vec::new();
 
     let mut offset = 12u64;
     let mut chunks = 0usize;
@@ -212,6 +213,19 @@ fn parse_aiff_layout(file: &mut File) -> Result<AiffLayout> {
                     })?;
                 ssnd_data_offset = Some(start);
             }
+            b"MARK" | b"INST" if size <= 1024 * 1024 => {
+                let sz = usize::try_from(size).unwrap_or(0);
+                let mut chunk_data = Vec::new();
+                if chunk_data.try_reserve_exact(sz).is_ok()
+                    && Read::by_ref(file)
+                        .take(size)
+                        .read_to_end(&mut chunk_data)
+                        .is_ok()
+                    && chunk_data.len() == sz
+                {
+                    aiff_extra_chunks.push((id, chunk_data));
+                }
+            }
             _ => {}
         }
 
@@ -247,6 +261,7 @@ fn parse_aiff_layout(file: &mut File) -> Result<AiffLayout> {
                 Endianness::Big
             }),
             annotations: Vec::new(),
+            aiff_extra_chunks,
         },
         ssnd_data_offset: data_offset,
         total_frames: frames,
@@ -385,9 +400,20 @@ pub fn encode_aiff(path: &Path, buffer: &AudioBuffer, opts: &FileFormatOptions) 
             .map_err(|_| CoreError::LimitExceeded("AIFF payload exceeds u32".to_string()))?;
     let ssnd_size = 8u32.saturating_add(data_bytes);
     let pad = data_bytes & 1;
+    let mut extra_total = 0u32;
+    for (_, payload) in &opts.aiff_extra_chunks {
+        let Ok(sz) = u32::try_from(payload.len()) else {
+            continue;
+        };
+        extra_total = extra_total
+            .saturating_add(8)
+            .saturating_add(sz)
+            .saturating_add(sz & 1);
+    }
     let form_size = 4u32
         .saturating_add(8 + 18)
-        .saturating_add(8 + ssnd_size + pad);
+        .saturating_add(8 + ssnd_size + pad)
+        .saturating_add(extra_total);
 
     let mut file = File::create(path)?;
     file.write_all(b"FORM")?;
@@ -434,6 +460,17 @@ pub fn encode_aiff(path: &Path, buffer: &AudioBuffer, opts: &FileFormatOptions) 
     file.write_all(&out)?;
     if pad == 1 {
         file.write_all(&[0u8])?;
+    }
+    for (id, payload) in &opts.aiff_extra_chunks {
+        let Ok(sz) = u32::try_from(payload.len()) else {
+            continue;
+        };
+        file.write_all(id)?;
+        file.write_all(&sz.to_be_bytes())?;
+        file.write_all(payload)?;
+        if (sz & 1) == 1 {
+            file.write_all(&[0u8])?;
+        }
     }
     Ok(())
 }

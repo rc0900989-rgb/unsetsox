@@ -1,12 +1,15 @@
-//! Pure-Rust read-only MP3 and OGG (Vorbis) inspector and decoder via `symphonia`.
+//! Pure-Rust read-only MP3, OGG (Vorbis), and M4A (AAC / ALAC) inspector and decoder via `symphonia`.
 //!
-//! Encoding MP3/OGG is intentionally out of scope for v0.1 (`CoreError::Unsupported`).
+//! Encoding MP3/OGG/M4A is intentionally out of scope (`CoreError::Unsupported`).
 
 use std::fs::File;
 use std::path::Path;
 
 use symphonia::core::audio::SampleBuffer;
-use symphonia::core::codecs::{CodecParameters, DecoderOptions, CODEC_TYPE_MP3, CODEC_TYPE_VORBIS};
+use symphonia::core::codecs::{
+    CodecParameters, DecoderOptions, CODEC_TYPE_AAC, CODEC_TYPE_ALAC, CODEC_TYPE_MP3,
+    CODEC_TYPE_VORBIS,
+};
 use symphonia::core::errors::Error as SymphoniaError;
 use symphonia::core::formats::FormatOptions;
 use symphonia::core::io::MediaSourceStream;
@@ -38,6 +41,9 @@ fn open_probed(
         FileFormat::Ogg => {
             hint.with_extension("ogg");
         }
+        FileFormat::M4a => {
+            hint.with_extension("m4a");
+        }
         _ => {}
     }
 
@@ -63,9 +69,8 @@ fn open_probed(
     let codec_params = track.codec_params.clone();
     let track_id = track.id;
 
-    // Ensure the track matches MP3 or Vorbis
     match codec_params.codec {
-        CODEC_TYPE_MP3 | CODEC_TYPE_VORBIS => {}
+        CODEC_TYPE_MP3 | CODEC_TYPE_VORBIS | CODEC_TYPE_AAC | CODEC_TYPE_ALAC => {}
         other => {
             return Err(CoreError::Unsupported(format!(
                 "unsupported codec type {:?} in '{}'",
@@ -83,30 +88,41 @@ fn build_metadata(
     codec_params: &CodecParameters,
     file_size: u64,
     decoded_frames: Option<u64>,
+    override_sr: Option<u32>,
+    override_ch: Option<u32>,
 ) -> Result<AudioMetadata> {
     let sample_rate = codec_params
         .sample_rate
+        .or(override_sr)
         .ok_or_else(|| CoreError::InvalidInput("missing sample rate in stream".to_string()))?;
     let channels = codec_params
         .channels
         .map(|c| c.count() as u32)
+        .or(override_ch)
         .ok_or_else(|| CoreError::InvalidInput("missing channel layout in stream".to_string()))?;
     let _ = AudioFormat::try_new(sample_rate, channels)?;
 
     let (file_format, encoding) = match codec_params.codec {
         CODEC_TYPE_MP3 => (FileFormat::Mp3, Encoding::Mp3),
         CODEC_TYPE_VORBIS => (FileFormat::Ogg, Encoding::Vorbis),
+        CODEC_TYPE_AAC => (FileFormat::M4a, Encoding::Aac),
+        CODEC_TYPE_ALAC => (FileFormat::M4a, Encoding::Alac),
         _ => (
             expected_fmt,
-            if expected_fmt == FileFormat::Mp3 {
-                Encoding::Mp3
-            } else {
-                Encoding::Vorbis
+            match expected_fmt {
+                FileFormat::Mp3 => Encoding::Mp3,
+                FileFormat::M4a => Encoding::Aac,
+                _ => Encoding::Vorbis,
             },
         ),
     };
 
     let precision_bits = codec_params.bits_per_sample.unwrap_or(16);
+    let bits_per_sample = if encoding == Encoding::Alac {
+        precision_bits
+    } else {
+        0
+    };
     let total_frames = decoded_frames.or(codec_params.n_frames);
 
     Ok(AudioMetadata {
@@ -114,22 +130,26 @@ fn build_metadata(
         sample_rate,
         channels,
         precision_bits,
-        bits_per_sample: 0,
+        bits_per_sample,
         total_frames,
         file_size,
         encoding,
         endianness: None,
         annotations: Vec::new(),
+        aiff_extra_chunks: Vec::new(),
     })
 }
 
-/// Inspects metadata for an MP3 or OGG (Vorbis) file without failing on missing frame counts.
+/// Inspects metadata for an MP3, OGG (Vorbis), or M4A (AAC/ALAC) file without failing
+/// when container headers omit channel layout or frame counts.
 pub fn inspect_mp3_or_ogg(path: &Path, expected_fmt: FileFormat) -> Result<AudioMetadata> {
     let (format, track_id, codec_params, file_size) = open_probed(path, expected_fmt)?;
-    let mut meta = build_metadata(expected_fmt, &codec_params, file_size, None)?;
+    let mut resolved_sr = codec_params.sample_rate;
+    let mut resolved_ch = codec_params.channels.map(|c| c.count() as u32);
+    let need_frame_count = codec_params.n_frames.is_none();
 
-    // For accurate frame count matching soxi when header omits n_frames, decode frame counts safely.
-    if meta.total_frames.is_none() {
+    let mut decoded_frames: Option<u64> = None;
+    if resolved_sr.is_none() || resolved_ch.is_none() || need_frame_count {
         let mut decoder = symphonia::default::get_codecs()
             .make(&codec_params, &DecoderOptions::default())
             .map_err(|e| CoreError::InvalidInput(format!("decoder init failed: {e}")))?;
@@ -156,7 +176,13 @@ pub fn inspect_mp3_or_ogg(path: &Path, expected_fmt: FileFormat) -> Result<Audio
             }
             match decoder.decode(&packet) {
                 Ok(audio_buf) => {
+                    let spec = *audio_buf.spec();
+                    resolved_sr.get_or_insert(spec.rate);
+                    resolved_ch.get_or_insert(spec.channels.count() as u32);
                     frames = frames.saturating_add(audio_buf.frames() as u64);
+                    if !need_frame_count && resolved_sr.is_some() && resolved_ch.is_some() {
+                        break;
+                    }
                 }
                 Err(SymphoniaError::DecodeError(_)) => continue,
                 Err(e) => {
@@ -164,26 +190,32 @@ pub fn inspect_mp3_or_ogg(path: &Path, expected_fmt: FileFormat) -> Result<Audio
                 }
             }
         }
-        meta.total_frames = Some(frames);
+        if need_frame_count {
+            decoded_frames = Some(frames);
+        }
     }
 
-    Ok(meta)
+    build_metadata(
+        expected_fmt,
+        &codec_params,
+        file_size,
+        decoded_frames,
+        resolved_sr,
+        resolved_ch,
+    )
 }
 
-/// Decodes an MP3 or OGG (Vorbis) file into the unified `f64` pipeline buffer.
+/// Decodes an MP3, OGG (Vorbis), or M4A (AAC/ALAC) file into the unified `f64` pipeline buffer.
 pub fn decode_mp3_or_ogg(
     path: &Path,
     expected_fmt: FileFormat,
 ) -> Result<(AudioMetadata, AudioBuffer)> {
     let (mut format, track_id, codec_params, file_size) = open_probed(path, expected_fmt)?;
-    let sample_rate = codec_params
-        .sample_rate
-        .ok_or_else(|| CoreError::InvalidInput("missing sample rate in stream".to_string()))?;
-    let channels = codec_params
-        .channels
-        .map(|c| c.count() as u32)
-        .ok_or_else(|| CoreError::InvalidInput("missing channel layout in stream".to_string()))?;
-    let audio_fmt = AudioFormat::try_new(sample_rate, channels)?;
+    let mut resolved_sr = codec_params.sample_rate;
+    let mut resolved_ch = codec_params.channels.map(|c| c.count() as u32);
+    if let (Some(sr), Some(ch)) = (resolved_sr, resolved_ch) {
+        let _ = AudioFormat::try_new(sr, ch)?;
+    }
 
     let mut decoder = symphonia::default::get_codecs()
         .make(&codec_params, &DecoderOptions::default())
@@ -214,6 +246,8 @@ pub fn decode_mp3_or_ogg(
         match decoder.decode(&packet) {
             Ok(decoded) => {
                 let spec = *decoded.spec();
+                resolved_sr.get_or_insert(spec.rate);
+                resolved_ch.get_or_insert(spec.channels.count() as u32);
                 let frames = decoded.frames();
                 if frames == 0 {
                     continue;
@@ -237,7 +271,7 @@ pub fn decode_mp3_or_ogg(
                 let chunk = sbuf.samples();
                 if out_samples.len().saturating_add(chunk.len()) > MAX_BUFFER_SAMPLES {
                     return Err(CoreError::LimitExceeded(
-                        "decoded MP3/OGG stream exceeds MAX_BUFFER_SAMPLES".to_string(),
+                        "decoded compressed stream exceeds MAX_BUFFER_SAMPLES".to_string(),
                     ));
                 }
                 out_samples.extend_from_slice(chunk);
@@ -249,6 +283,11 @@ pub fn decode_mp3_or_ogg(
         }
     }
 
+    let sample_rate = resolved_sr
+        .ok_or_else(|| CoreError::InvalidInput("missing sample rate in stream".to_string()))?;
+    let channels = resolved_ch
+        .ok_or_else(|| CoreError::InvalidInput("missing channel layout in stream".to_string()))?;
+    let audio_fmt = AudioFormat::try_new(sample_rate, channels)?;
     let ch = channels as usize;
     let total_frames = out_samples.len().checked_div(ch).unwrap_or(0);
     let buf = AudioBuffer::from_interleaved(audio_fmt, out_samples)?;
@@ -257,6 +296,8 @@ pub fn decode_mp3_or_ogg(
         &codec_params,
         file_size,
         Some(total_frames as u64),
+        Some(sample_rate),
+        Some(channels),
     )?;
     Ok((meta, buf))
 }

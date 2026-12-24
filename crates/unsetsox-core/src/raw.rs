@@ -54,6 +54,7 @@ pub fn inspect_raw(path: &Path, opts: &FileFormatOptions) -> Result<AudioMetadat
         encoding: enc,
         endianness: Some(endian),
         annotations: Vec::new(),
+        aiff_extra_chunks: Vec::new(),
     })
 }
 

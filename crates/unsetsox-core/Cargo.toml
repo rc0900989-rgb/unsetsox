@@ -4,10 +4,12 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.85"
 license = "MIT OR Apache-2.0"
-authors = ["UnsetLab"]
+authors = ["Quillon Holden (UnsetLab)"]
+description = "Pure-Rust, zero-C-dependency, #![forbid(unsafe_code)] audio DSP and codec engine for unsetsox"
+repository = "https://github.com/rc0900989-rgb/unsetsox"
 
 [dependencies]
-symphonia = { version = "=0.5.5", default-features = false, features = ["mp3", "ogg", "vorbis"] }
+symphonia = { version = "=0.5.5", default-features = false, features = ["mp3", "ogg", "vorbis", "isomp4", "aac", "alac"] }
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

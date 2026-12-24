@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use unsetsox_cli::parser::{parse_batch_args, parse_sox_args, BatchCommand};
+use unsetsox::parser::{parse_batch_args, parse_sox_args, BatchCommand};
 use unsetsox_core::{
     build_effect, decode_file, encode_file, EffectChain, FileFormat, FileFormatOptions,
 };
@@ -50,7 +50,7 @@ fn is_supported_audio_ext(path: &Path) -> bool {
     };
     matches!(
         ext.to_ascii_lowercase().as_str(),
-        "wav" | "flac" | "aif" | "aiff" | "mp3" | "ogg" | "oga" | "raw"
+        "wav" | "rf64" | "flac" | "aif" | "aiff" | "mp3" | "ogg" | "oga" | "m4a" | "mp4" | "raw"
     )
 }
 
@@ -81,6 +81,7 @@ fn output_extension_for(fmt: FileFormat) -> &'static str {
         FileFormat::Raw => "raw",
         FileFormat::Mp3 => "mp3",
         FileFormat::Ogg => "ogg",
+        FileFormat::M4a => "m4a",
     }
 }
 
@@ -114,6 +115,12 @@ fn process_single_batch_file(
             16 | 24 | 32 => in_meta.bits_per_sample,
             _ => 16,
         });
+    }
+    if out_opts.metadata_annotations.is_empty() {
+        out_opts.metadata_annotations = in_meta.annotations;
+    }
+    if out_opts.aiff_extra_chunks.is_empty() {
+        out_opts.aiff_extra_chunks = in_meta.aiff_extra_chunks;
     }
 
     // All writes go through `encode_file` -> `write_atomic_with` (sibling temp + sync_all + rename).
@@ -238,9 +245,6 @@ fn run() -> Result<CliOutcome, String> {
 
     let mut in_guard = TempGuard(None);
     let effective_in = if cmd.input_path.as_os_str() == "-" {
-        if cmd.input_opts.file_format.is_none() {
-            return Err("reading from stdin ('-') requires an explicit -t <format>".to_string());
-        }
         let tmp_in = unique_pipe_temp("in");
         in_guard.0 = Some(tmp_in.clone());
         let mut f = File::create(&tmp_in).map_err(|e| format!("stdin temp create failed: {e}"))?;
@@ -272,6 +276,12 @@ fn run() -> Result<CliOutcome, String> {
             16 | 24 | 32 => in_meta.bits_per_sample,
             _ => 16,
         });
+    }
+    if out_opts.metadata_annotations.is_empty() {
+        out_opts.metadata_annotations = in_meta.annotations;
+    }
+    if out_opts.aiff_extra_chunks.is_empty() {
+        out_opts.aiff_extra_chunks = in_meta.aiff_extra_chunks;
     }
 
     if cmd.output_path.as_os_str() == "-n" {
