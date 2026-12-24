@@ -15,6 +15,7 @@
 pub mod aiff;
 pub mod atomic;
 pub mod codec;
+pub mod combine;
 pub mod dsp;
 pub mod effect;
 pub mod error;
@@ -24,6 +25,7 @@ pub mod loudnorm;
 pub mod mp3_ogg;
 pub mod pipeline;
 pub mod raw;
+pub mod stream;
 pub mod wav;
 
 pub use atomic::write_atomic_with;
@@ -31,9 +33,13 @@ pub use codec::{
     decode_file, encode_file, inspect_file, resolve_format, resolve_input_format,
     sniff_file_format, sniff_magic_bytes,
 };
+pub use combine::{combine_buffers, CombineMode};
 pub use effect::{build_effect, Effect, EffectChain};
 pub use error::{CoreError, Result};
 pub use format::{AudioFormat, AudioMetadata, Encoding, Endianness, FileFormat, FileFormatOptions};
 pub use loudnorm::{measure_loudness, LoudnessReport, LoudnormEffect};
 pub use pipeline::AudioBuffer;
+pub use stream::{
+    try_stream_wav_to_wav, StreamChain, WavStreamReader, WavStreamWriter, STREAM_CHUNK_FRAMES,
+};
 pub use wav::{encode_wav_rf64, inspect_wav};

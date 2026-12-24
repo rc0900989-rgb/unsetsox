@@ -126,4 +126,59 @@ fn all_dsp_hot_paths_zero_heap_allocations() {
         }
     });
     assert!(acc.is_finite());
+
+    // 4. Full O(1) streaming WAV decode -> StreamChain (gain + highpass) -> WAV encode hot loop
+    {
+        use unsetsox_core::{
+            encode_file, AudioBuffer, AudioFormat, FileFormatOptions, StreamChain, WavStreamReader,
+            WavStreamWriter, STREAM_CHUNK_FRAMES,
+        };
+        let dir =
+            std::env::temp_dir().join(format!("unsetsox_zero_alloc_stream_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let in_wav = dir.join("in.wav");
+        let out_wav = dir.join("out.wav");
+
+        let fmt = AudioFormat::try_new(48_000, 2).expect("valid fmt");
+        let frames = STREAM_CHUNK_FRAMES * 3 + 123;
+        let samples: Vec<f64> = (0..frames * 2)
+            .map(|i| (i as f64 * 0.01).sin() * 0.5)
+            .collect();
+        let abuf = AudioBuffer::from_interleaved(fmt, samples).expect("buf");
+        encode_file(&in_wav, &abuf, &FileFormatOptions::default()).expect("encode in.wav");
+
+        let mut reader = WavStreamReader::open(&in_wav).expect("open stream reader");
+        let mut writer = WavStreamWriter::create(
+            &out_wav,
+            fmt,
+            &FileFormatOptions::default(),
+            Some(frames as u64),
+        )
+        .expect("create stream writer");
+        let mut chain = StreamChain::try_build(
+            &[
+                ("gain".to_string(), vec!["-3".to_string()]),
+                ("highpass".to_string(), vec!["120".to_string()]),
+            ],
+            48_000,
+        )
+        .expect("build stream chain")
+        .expect("streaming capable");
+        let mut chunk_buf = vec![0.0_f64; STREAM_CHUNK_FRAMES * 2];
+
+        let mut total_frames = 0usize;
+        assert_zero_allocs("streaming_wav_decode_dsp_encode_hot_loop", || loop {
+            let n = reader.read_chunk_into(&mut chunk_buf).expect("read chunk");
+            if n == 0 {
+                break;
+            }
+            let active = &mut chunk_buf[..n * 2];
+            chain.process_in_place(active, 2);
+            writer.write_chunk(active).expect("write chunk");
+            total_frames += n;
+        });
+        assert_eq!(total_frames, frames);
+        writer.finish().expect("finish writer");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

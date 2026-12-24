@@ -11,7 +11,8 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use unsetsox::parser::{parse_batch_args, parse_sox_args, BatchCommand};
 use unsetsox_core::{
-    build_effect, decode_file, encode_file, EffectChain, FileFormat, FileFormatOptions,
+    build_effect, combine_buffers, decode_file, encode_file, try_stream_wav_to_wav, EffectChain,
+    FileFormat, FileFormatOptions,
 };
 
 /// Maximum bytes accepted from stdin to keep memory/disk bounded on untrusted pipes (256 MiB).
@@ -233,7 +234,7 @@ fn run() -> Result<CliOutcome, String> {
         let mut out = io::stdout().lock();
         if let Err(e) = writeln!(
             out,
-            "Usage: unsetsox [global-opts] [in-opts] infile [out-opts] outfile [effect [args]...]\n       unsetsox --batch <in_dir> <out_dir> [--jobs N] [out-opts] [effect [args]...]"
+            "Usage: unsetsox [global-opts] ([in-opts] infile)+ [out-opts] outfile [effect [args]...]\n       unsetsox --batch <in_dir> <out_dir> [--jobs N] [out-opts] [effect [args]...]"
         ) {
             if e.kind() == ErrorKind::BrokenPipe {
                 return Ok(CliOutcome::BrokenPipe);
@@ -243,24 +244,64 @@ fn run() -> Result<CliOutcome, String> {
         return Ok(CliOutcome::Ok);
     }
 
-    let mut in_guard = TempGuard(None);
-    let effective_in = if cmd.input_path.as_os_str() == "-" {
-        let tmp_in = unique_pipe_temp("in");
-        in_guard.0 = Some(tmp_in.clone());
-        let mut f = File::create(&tmp_in).map_err(|e| format!("stdin temp create failed: {e}"))?;
-        let mut limited = io::stdin().take(MAX_STDIN_BYTES + 1);
-        let copied =
-            io::copy(&mut limited, &mut f).map_err(|e| format!("failed reading stdin: {e}"))?;
-        if copied > MAX_STDIN_BYTES {
-            return Err(format!("stdin exceeds {MAX_STDIN_BYTES} byte safety limit"));
+    // Fast O(1) constant-memory streaming path for regular single-input WAV/RF64 -> WAV/RF64
+    if cmd.inputs.len() == 1
+        && cmd.input_path.as_os_str() != "-"
+        && cmd.output_path.as_os_str() != "-"
+        && cmd.output_path.as_os_str() != "-n"
+    {
+        let effect_pairs: Vec<(String, Vec<String>)> = cmd
+            .effects
+            .iter()
+            .map(|e| (e.name.clone(), e.args.clone()))
+            .collect();
+        if try_stream_wav_to_wav(
+            &cmd.input_path,
+            &cmd.input_opts,
+            &cmd.output_path,
+            &cmd.output_opts,
+            &effect_pairs,
+        )
+        .map_err(|e| e.to_string())?
+        {
+            return Ok(CliOutcome::Ok);
         }
-        tmp_in
-    } else {
-        cmd.input_path.clone()
-    };
+    }
 
-    let (in_meta, buffer) =
-        decode_file(&effective_in, &cmd.input_opts).map_err(|e| e.to_string())?;
+    let mut in_guards: Vec<TempGuard> = Vec::new();
+    let mut decoded_buffers = Vec::with_capacity(cmd.inputs.len());
+    let mut first_meta = None;
+    for input in &cmd.inputs {
+        let effective_in = if input.path.as_os_str() == "-" {
+            let tmp_in = unique_pipe_temp("in");
+            in_guards.push(TempGuard(Some(tmp_in.clone())));
+            let mut f =
+                File::create(&tmp_in).map_err(|e| format!("stdin temp create failed: {e}"))?;
+            let mut limited = io::stdin().take(MAX_STDIN_BYTES + 1);
+            let copied =
+                io::copy(&mut limited, &mut f).map_err(|e| format!("failed reading stdin: {e}"))?;
+            if copied > MAX_STDIN_BYTES {
+                return Err(format!("stdin exceeds {MAX_STDIN_BYTES} byte safety limit"));
+            }
+            tmp_in
+        } else {
+            input.path.clone()
+        };
+        let (meta, buf) = decode_file(&effective_in, &input.opts).map_err(|e| e.to_string())?;
+        if first_meta.is_none() {
+            first_meta = Some(meta);
+        }
+        decoded_buffers.push(buf);
+    }
+    let in_meta = first_meta.ok_or_else(|| "missing input file".to_string())?;
+    let buffer = if decoded_buffers.len() == 1 {
+        decoded_buffers
+            .into_iter()
+            .next()
+            .ok_or_else(|| "missing decoded buffer".to_string())?
+    } else {
+        combine_buffers(&decoded_buffers, cmd.combine_mode).map_err(|e| e.to_string())?
+    };
 
     let mut chain = EffectChain::new();
     for spec in &cmd.effects {

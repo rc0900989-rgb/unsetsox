@@ -27,21 +27,21 @@ const MAX_META_CHUNK_BYTES: u64 = 1024 * 1024;
 const MAX_CHUNKS: usize = 4096;
 
 #[derive(Debug, Clone, Copy)]
-struct WavFmt {
-    channels: u32,
-    sample_rate: u32,
-    block_align: u16,
-    bits_per_sample: u16,
-    precision_bits: u32,
-    encoding: Encoding,
+pub(crate) struct WavFmt {
+    pub(crate) channels: u32,
+    pub(crate) sample_rate: u32,
+    pub(crate) block_align: u16,
+    pub(crate) bits_per_sample: u16,
+    pub(crate) precision_bits: u32,
+    pub(crate) encoding: Encoding,
 }
 
 #[derive(Debug, Clone)]
-struct WavLayout {
-    meta: AudioMetadata,
-    data_offset: u64,
-    data_bytes: u64,
-    fmt: WavFmt,
+pub(crate) struct WavLayout {
+    pub(crate) meta: AudioMetadata,
+    pub(crate) data_offset: u64,
+    pub(crate) data_bytes: u64,
+    pub(crate) fmt: WavFmt,
 }
 
 fn read_u16_le(bytes: &[u8], offset: usize) -> Result<u16> {
@@ -234,7 +234,7 @@ fn soxi_key_to_info_tag(key: &str) -> Option<&'static [u8; 4]> {
     }
 }
 
-fn build_list_info_chunk(annotations: &[(String, String)]) -> Vec<u8> {
+pub(crate) fn build_list_info_chunk(annotations: &[(String, String)]) -> Vec<u8> {
     let mut body = Vec::new();
     for (k, v) in annotations {
         if v.is_empty() {
@@ -321,7 +321,7 @@ fn read_bounded_chunk(file: &mut File, size: u64, limit: u64, label: &str) -> Re
     Ok(payload)
 }
 
-fn parse_wav_layout(file: &mut File) -> Result<WavLayout> {
+pub(crate) fn parse_wav_layout(file: &mut File) -> Result<WavLayout> {
     let file_size = file.metadata()?.len();
     if file_size < 12 {
         return Err(CoreError::InvalidInput(format!(

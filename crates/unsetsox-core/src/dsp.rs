@@ -360,6 +360,11 @@ impl BiquadEffect {
             },
         })
     }
+
+    pub(crate) fn coeffs_for_rate(&self, sample_rate: u32) -> (f64, f64, f64, f64, f64) {
+        let c = compute_biquad(self.kind, f64::from(sample_rate));
+        (c.b0, c.b1, c.b2, c.a1, c.a2)
+    }
 }
 
 impl Effect for BiquadEffect {

@@ -5,7 +5,7 @@
 
 use std::path::PathBuf;
 
-use unsetsox_core::{Encoding, Endianness, FileFormat, FileFormatOptions};
+use unsetsox_core::{CombineMode, Encoding, Endianness, FileFormat, FileFormatOptions};
 
 /// A single effect invocation parsed in argv order.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -14,12 +14,21 @@ pub struct EffectSpec {
     pub args: Vec<String>,
 }
 
+/// A single input file with its preceding per-file format options.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InputFileSpec {
+    pub opts: FileFormatOptions,
+    pub path: PathBuf,
+}
+
 /// Complete parsed `unsetsox` command.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SoxCommand {
     pub no_dither: bool,
     pub verbosity: Option<u8>,
     pub show_help: bool,
+    pub combine_mode: CombineMode,
+    pub inputs: Vec<InputFileSpec>,
     pub input_opts: FileFormatOptions,
     pub input_path: PathBuf,
     pub output_opts: FileFormatOptions,
@@ -59,6 +68,8 @@ const KNOWN_EFFECTS: &[&str] = &[
     "synth",
     "spectrogram",
     "dither",
+    "dcshift",
+    "compand",
     "tempo",
     "pitch",
     "bend",
@@ -67,6 +78,15 @@ const KNOWN_EFFECTS: &[&str] = &[
 
 fn is_effect_name(token: &str) -> bool {
     KNOWN_EFFECTS.contains(&token)
+}
+
+fn looks_like_file_path(token: &str) -> bool {
+    token == "-"
+        || token == "-n"
+        || token.contains('.')
+        || token.contains('/')
+        || token.contains('\\')
+        || std::path::Path::new(token).exists()
 }
 
 fn parse_format_opt(
@@ -132,14 +152,8 @@ fn parse_format_opt(
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ParseState {
-    GlobalOrInOpts,
-    OutOpts,
-    Effects,
-}
-
-/// Parses `unsetsox` argv strictly respecting flag position.
+/// Parses `unsetsox` argv strictly respecting flag position and multi-input synthesis
+/// (`[global-opts] ([in-opts] infile)+ [out-opts] outfile [effect [args]...]`).
 pub fn parse_sox_args<I, S>(args: I) -> std::result::Result<SoxCommand, String>
 where
     I: IntoIterator<Item = S>,
@@ -148,20 +162,20 @@ where
     let raw: Vec<String> = args.into_iter().map(|s| s.as_ref().to_string()).collect();
     let mut iter = raw.into_iter();
 
-    let mut state = ParseState::GlobalOrInOpts;
+    let mut in_effects = false;
     let mut no_dither = false;
     let mut verbosity = None;
     let mut show_help = false;
-    let mut input_opts = FileFormatOptions::default();
-    let mut output_opts = FileFormatOptions::default();
-    let mut input_path: Option<PathBuf> = None;
-    let mut output_path: Option<PathBuf> = None;
+    let mut combine_mode = CombineMode::Concatenate;
+    let mut pending_opts = FileFormatOptions::default();
+    let mut has_pending_opts = false;
+    let mut files: Vec<InputFileSpec> = Vec::new();
     let mut effects: Vec<EffectSpec> = Vec::new();
     let mut end_of_flags = false;
 
     while let Some(tok) = iter.next() {
-        if state == ParseState::GlobalOrInOpts {
-            if !end_of_flags && (tok == "-h" || tok == "--help") {
+        if !in_effects {
+            if !end_of_flags && files.is_empty() && (tok == "-h" || tok == "--help") {
                 show_help = true;
                 break;
             }
@@ -173,10 +187,34 @@ where
                 no_dither = true;
                 continue;
             }
-            if !end_of_flags && (tok == "-q" || tok == "-S" || tok == "--no-show-progress") {
+            if !end_of_flags
+                && files.is_empty()
+                && (tok == "-q" || tok == "-S" || tok == "--no-show-progress")
+            {
                 continue;
             }
-            if !end_of_flags && tok.starts_with("-V") {
+            if !end_of_flags && files.is_empty() && tok == "-m" {
+                combine_mode = CombineMode::Mix;
+                continue;
+            }
+            if !end_of_flags && files.is_empty() && tok == "-M" {
+                combine_mode = CombineMode::Merge;
+                continue;
+            }
+            if !end_of_flags && files.is_empty() && tok == "--combine" {
+                let v = iter
+                    .next()
+                    .ok_or_else(|| "option --combine requires a mode argument".to_string())?;
+                combine_mode = CombineMode::from_sox_name(&v).map_err(|e| e.to_string())?;
+                continue;
+            }
+            if !end_of_flags && files.is_empty() {
+                if let Some(v) = tok.strip_prefix("--combine=") {
+                    combine_mode = CombineMode::from_sox_name(v).map_err(|e| e.to_string())?;
+                    continue;
+                }
+            }
+            if !end_of_flags && files.is_empty() && tok.starts_with("-V") {
                 let rest = &tok[2..];
                 if rest.is_empty() {
                     verbosity = Some(2);
@@ -185,35 +223,32 @@ where
                 }
                 continue;
             }
-            if !end_of_flags && parse_format_opt(&tok, &mut iter, &mut input_opts)? {
-                continue;
-            }
-            if !end_of_flags && tok.starts_with('-') && tok != "-" {
-                return Err(format!("unknown global/input option: '{tok}'"));
-            }
-            input_path = Some(PathBuf::from(tok));
-            state = ParseState::OutOpts;
-            continue;
-        }
-
-        if state == ParseState::OutOpts {
-            if !end_of_flags && tok == "--" {
-                end_of_flags = true;
-                continue;
-            }
-            if !end_of_flags && (tok == "-D" || tok == "--no-dither") {
-                no_dither = true;
-                continue;
-            }
-            if !end_of_flags && parse_format_opt(&tok, &mut iter, &mut output_opts)? {
+            if !end_of_flags && parse_format_opt(&tok, &mut iter, &mut pending_opts)? {
+                has_pending_opts = true;
                 continue;
             }
             if !end_of_flags && tok.starts_with('-') && tok != "-" && tok != "-n" {
+                if files.is_empty() {
+                    return Err(format!("unknown global/input option: '{tok}'"));
+                }
                 return Err(format!("unknown output option: '{tok}'"));
             }
-            output_path = Some(PathBuf::from(tok));
-            state = ParseState::Effects;
-            continue;
+
+            // Once we have at least 1 input + 1 output and no pending file options,
+            // transition into Effects if this token is an effect name (or not a file path).
+            if files.len() >= 2
+                && !has_pending_opts
+                && (is_effect_name(&tok) || !looks_like_file_path(&tok))
+            {
+                in_effects = true;
+            } else {
+                files.push(InputFileSpec {
+                    opts: std::mem::take(&mut pending_opts),
+                    path: PathBuf::from(tok),
+                });
+                has_pending_opts = false;
+                continue;
+            }
         }
 
         // Effects state: collect ordered effect specs (separated by known effect names or `:`)
@@ -235,25 +270,37 @@ where
             no_dither,
             verbosity,
             show_help: true,
-            input_opts,
+            combine_mode,
+            inputs: Vec::new(),
+            input_opts: FileFormatOptions::default(),
             input_path: PathBuf::new(),
-            output_opts,
+            output_opts: FileFormatOptions::default(),
             output_path: PathBuf::new(),
             effects,
         });
     }
 
-    let input_path = input_path.ok_or_else(|| "missing input file".to_string())?;
-    let output_path = output_path.ok_or_else(|| "missing output file".to_string())?;
+    if files.is_empty() {
+        return Err("missing input file".to_string());
+    }
+    if files.len() < 2 {
+        return Err("missing output file".to_string());
+    }
+    let output = files
+        .pop()
+        .ok_or_else(|| "missing output file".to_string())?;
+    let first_input = files[0].clone();
 
     Ok(SoxCommand {
         no_dither,
         verbosity,
         show_help: false,
-        input_opts,
-        input_path,
-        output_opts,
-        output_path,
+        combine_mode,
+        inputs: files,
+        input_opts: first_input.opts,
+        input_path: first_input.path,
+        output_opts: output.opts,
+        output_path: output.path,
         effects,
     })
 }
