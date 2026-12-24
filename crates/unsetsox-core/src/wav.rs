@@ -300,13 +300,9 @@ fn parse_wav_layout(file: &mut File) -> Result<WavLayout> {
             b"data" => {
                 data_info = Some((payload_start, size));
             }
-            b"LIST" => {
-                if size <= MAX_META_CHUNK_BYTES {
-                    if let Ok(payload) =
-                        read_bounded_chunk(file, size, MAX_META_CHUNK_BYTES, "LIST")
-                    {
-                        parse_list_info_chunk(&payload, &mut annotations);
-                    }
+            b"LIST" if size <= MAX_META_CHUNK_BYTES => {
+                if let Ok(payload) = read_bounded_chunk(file, size, MAX_META_CHUNK_BYTES, "LIST") {
+                    parse_list_info_chunk(&payload, &mut annotations);
                 }
             }
             _ => {}

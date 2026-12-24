@@ -955,19 +955,18 @@ impl PolyphaseResampler {
         let mut acc_buf = [0.0_f64; crate::format::MAX_CHANNELS as usize];
 
         for of in 0..out_frames {
-            let (base, phase_idx, interp_alpha) = if self.exact_up > 0 {
-                let num = (of as u64) * self.exact_down;
-                let base = (num / self.exact_up) as i64;
-                let phase = (of as u64 % self.exact_up) as usize;
-                (base, phase, 0.0_f64)
-            } else {
-                let center = (of as f64) / self.ratio;
-                let base = center.floor() as i64;
-                let frac = center - (base as f64);
-                let scaled = frac * (INTERP_PHASES as f64);
-                let p0 = (scaled.floor() as usize).min(self.num_phases.saturating_sub(2));
-                (base, p0, scaled - (p0 as f64))
-            };
+            let (base, phase_idx, interp_alpha) =
+                if let Some(base_u) = ((of as u64) * self.exact_down).checked_div(self.exact_up) {
+                    let phase = (of as u64).checked_rem(self.exact_up).unwrap_or(0) as usize;
+                    (base_u as i64, phase, 0.0_f64)
+                } else {
+                    let center = (of as f64) / self.ratio;
+                    let base = center.floor() as i64;
+                    let frac = center - (base as f64);
+                    let scaled = frac * (INTERP_PHASES as f64);
+                    let p0 = (scaled.floor() as usize).min(self.num_phases.saturating_sub(2));
+                    (base, p0, scaled - (p0 as f64))
+                };
 
             let first_idx = base - half;
             let last_idx = base + half;

@@ -250,7 +250,7 @@ pub fn decode_mp3_or_ogg(
     }
 
     let ch = channels as usize;
-    let total_frames = if ch > 0 { out_samples.len() / ch } else { 0 };
+    let total_frames = out_samples.len().checked_div(ch).unwrap_or(0);
     let buf = AudioBuffer::from_interleaved(audio_fmt, out_samples)?;
     let meta = build_metadata(
         expected_fmt,

@@ -570,9 +570,7 @@ fn decode_subframe(br: &mut BitReader<'_>, block_size: usize, mut bps: u8) -> Re
     if stype == 0 {
         // CONSTANT
         let v = br.read_i64(bps)?;
-        for s in &mut samples {
-            *s = v;
-        }
+        samples.fill(v);
     } else if stype == 1 {
         // VERBATIM
         for s in &mut samples {

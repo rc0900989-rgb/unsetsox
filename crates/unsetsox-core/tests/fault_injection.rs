@@ -95,8 +95,7 @@ fn atomic_write_leaves_no_dirty_file_on_eio() {
     let res = write_atomic_with(&dest, |tmp| {
         let mut f = fs::File::create(tmp)?;
         f.write_all(b"PARTIAL_HEADER_BEFORE_EIO")?;
-        Err(CoreError::Io(io::Error::new(
-            ErrorKind::Other,
+        Err(CoreError::Io(io::Error::other(
             "injected EIO: input/output error at byte 25",
         )))
     });

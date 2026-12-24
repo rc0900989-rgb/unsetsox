@@ -58,11 +58,7 @@ impl AudioBuffer {
     #[must_use]
     pub fn frames(&self) -> usize {
         let ch = self.format.channels as usize;
-        if ch == 0 {
-            0
-        } else {
-            self.samples.len() / ch
-        }
+        self.samples.len().checked_div(ch).unwrap_or(0)
     }
 
     /// Immutable slice of interleaved `f64` samples.
