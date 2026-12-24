@@ -1,0 +1,131 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check-and-test:
+    name: Build, Lint, Zero-Alloc & Fault-Injection (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo registry and target
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Clippy (-D warnings)
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Run full workspace test suite (unit, fault-injection, zero-alloc)
+        run: cargo test --workspace --locked
+
+      - name: Run zero-alloc DSP hot-path assertions explicitly
+        run: cargo test -p unsetsox-core --test zero_alloc_hotpath --locked -- --nocapture
+
+      - name: Build release binaries
+        run: cargo build --release --locked --bins
+
+  reproducible-build:
+    name: Bit-for-Bit Reproducible Build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry
+        uses: Swatinem/rust-cache@v2
+
+      - name: Verify cross-directory SHA-256 identity
+        run: bash ./scripts/verify_reproducible.sh
+
+  rfc9639-flac-compliance:
+    name: IETF RFC 9639 FLAC Bit-Exact Compliance
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry and target
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install reference ffmpeg
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg
+
+      - name: Build release unsetsox
+        run: cargo build --release --locked --bin unsetsox
+
+      - name: Clone official ietf-wg-cellar/flac-test-files
+        run: git clone --depth 1 https://github.com/ietf-wg-cellar/flac-test-files.git /tmp/flac-test-files
+
+      - name: Verify 64/64 subset bit-exact & 11/11 faulty zero-panic
+        run: |
+          set -euo pipefail
+          SUBSET_PASS=0
+          SUBSET_TOTAL=0
+          for f in /tmp/flac-test-files/subset/*.flac; do
+            SUBSET_TOTAL=$((SUBSET_TOTAL + 1))
+            ./target/release/unsetsox "$f" -t raw -e signed-integer -b 32 -L /tmp/u.raw
+            ffmpeg -y -v error -i "$f" -f s32le -acodec pcm_s32le /tmp/f.raw
+            if ! cmp -s /tmp/u.raw /tmp/f.raw; then
+              echo "BIT-EXACT MISMATCH: $f" >&2
+              exit 1
+            fi
+            SUBSET_PASS=$((SUBSET_PASS + 1))
+          done
+          echo "RFC 9639 subset/: ${SUBSET_PASS} / ${SUBSET_TOTAL} BIT-EXACT"
+
+          FAULTY_TOTAL=0
+          for f in /tmp/flac-test-files/faulty/*.flac; do
+            FAULTY_TOTAL=$((FAULTY_TOTAL + 1))
+            set +e
+            ./target/release/unsetsox "$f" -n 2>/tmp/err.txt
+            rc=$?
+            set -e
+            if [[ $rc -ge 128 ]] || grep -qi "panicked at" /tmp/err.txt; then
+              echo "CRASH/PANIC ON FAULTY STREAM: $f (rc=$rc)" >&2
+              cat /tmp/err.txt >&2
+              exit 1
+            fi
+          done
+          echo "RFC 9639 faulty/: ${FAULTY_TOTAL} / ${FAULTY_TOTAL} SAFE (0 panics)"
+
+  kani-formal-verification:
+    name: Kani Formal Verification (10 Proof Harnesses)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install and setup Kani
+        run: |
+          cargo install --locked kani-verifier
+          cargo kani setup
+
+      - name: Run all Kani proof harnesses
+        run: cargo kani -Z stubbing -p unsetsox-core
