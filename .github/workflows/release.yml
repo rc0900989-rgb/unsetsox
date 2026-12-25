@@ -5,6 +5,11 @@ on:
     tags:
       - 'v*'
   workflow_dispatch:
+    inputs:
+      pypi_only:
+        description: 'Only build PyPI wheels + sdist and upload to PyPI (skip binaries/Release/crates.io)'
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -16,6 +21,7 @@ jobs:
   build:
     name: Build (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
+    if: github.event_name != 'workflow_dispatch' || inputs.pypi_only != true
     strategy:
       fail-fast: false
       matrix:
@@ -182,7 +188,7 @@ jobs:
   build-wheels:
     name: Build PyPI Wheel (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.pypi_only == true)
     strategy:
       fail-fast: false
       matrix:
@@ -190,21 +196,29 @@ jobs:
           - os: ubuntu-latest
             target: x86_64
             manylinux: auto
+            deployment_target: ""
           - os: windows-latest
             target: x64
             manylinux: ""
-          - os: macos-latest
+            deployment_target: ""
+          - os: macos-15-intel
             target: aarch64
             manylinux: ""
+            deployment_target: "11.0"
           - os: macos-15-intel
             target: x86_64
             manylinux: ""
+            deployment_target: ""
     steps:
       - uses: actions/checkout@v4
 
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
+
+      - name: Ensure Rust target installed (macOS cross-compile)
+        if: runner.os == 'macOS' && matrix.target == 'aarch64'
+        run: rustup target add aarch64-apple-darwin
 
       - name: Build abi3-py39 wheel (Linux manylinux)
         if: runner.os == 'Linux'
@@ -217,6 +231,8 @@ jobs:
       - name: Build abi3-py39 wheel (Windows / macOS)
         if: runner.os != 'Linux'
         uses: PyO3/maturin-action@v1
+        env:
+          MACOSX_DEPLOYMENT_TARGET: ${{ matrix.deployment_target }}
         with:
           target: ${{ matrix.target }}
           args: --release --manifest-path crates/unsetsox-py/Cargo.toml --out dist-wheels
@@ -230,7 +246,7 @@ jobs:
   build-sdist:
     name: Build PyPI Source Distribution (sdist)
     runs-on: ubuntu-latest
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.pypi_only == true)
     steps:
       - uses: actions/checkout@v4
 
@@ -250,7 +266,14 @@ jobs:
     name: Publish Wheels & sdist to PyPI
     needs: [publish, build-wheels, build-sdist]
     runs-on: ubuntu-latest
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: >-
+      always() &&
+      needs.build-wheels.result == 'success' &&
+      needs.build-sdist.result == 'success' &&
+      (
+        (startsWith(github.ref, 'refs/tags/v') && needs.publish.result == 'success') ||
+        (github.event_name == 'workflow_dispatch' && inputs.pypi_only == true)
+      )
     steps:
       - name: Download all wheels and sdist
         uses: actions/download-artifact@v4
