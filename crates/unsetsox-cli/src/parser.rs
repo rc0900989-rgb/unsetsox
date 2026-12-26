@@ -5,7 +5,9 @@
 
 use std::path::PathBuf;
 
-use unsetsox_core::{CombineMode, Encoding, Endianness, FileFormat, FileFormatOptions};
+use unsetsox_core::{
+    AuditThresholds, CombineMode, Encoding, Endianness, FileFormat, FileFormatOptions,
+};
 
 /// A single effect invocation parsed in argv order.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -36,6 +38,66 @@ pub struct SoxCommand {
     pub effects: Vec<EffectSpec>,
 }
 
+/// Built-in production presets for `unsetsox --batch --preset <name>`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BatchPreset {
+    /// 16 kHz mono 16-bit WAV + 80 Hz highpass (Whisper / ASR / speech ML).
+    Whisper,
+    /// 48 kHz 24-bit + EBU R128 loudnorm (-14.0 LUFS, -1.0 dBTP).
+    Broadcast,
+    /// 48 kHz 24-bit WAV + 20 Hz highpass + trim leading/trailing silence + -1 dBFS norm.
+    Sample,
+}
+
+impl BatchPreset {
+    pub fn parse(name: &str) -> std::result::Result<Self, String> {
+        match name.to_ascii_lowercase().as_str() {
+            "whisper" | "asr" => Ok(Self::Whisper),
+            "broadcast" | "podcast" => Ok(Self::Broadcast),
+            "sample" | "oneshot" => Ok(Self::Sample),
+            other => Err(format!(
+                "unknown preset '{other}'; expected 'whisper', 'broadcast', or 'sample'"
+            )),
+        }
+    }
+
+    fn apply(self, out_opts: &mut FileFormatOptions, user_effects: &mut Vec<EffectSpec>) {
+        let eff = |name: &str, args: &[&str]| EffectSpec {
+            name: name.to_string(),
+            args: args.iter().map(|s| (*s).to_string()).collect(),
+        };
+        let mut preset_effects = match self {
+            Self::Whisper => {
+                out_opts.file_format.get_or_insert(FileFormat::Wav);
+                out_opts.sample_rate.get_or_insert(16_000);
+                out_opts.channels.get_or_insert(1);
+                out_opts.bits_per_sample.get_or_insert(16);
+                vec![eff("highpass", &["80"])]
+            }
+            Self::Broadcast => {
+                out_opts.sample_rate.get_or_insert(48_000);
+                out_opts.bits_per_sample.get_or_insert(24);
+                vec![eff("loudnorm", &["-14.0", "-1.0"])]
+            }
+            Self::Sample => {
+                out_opts.file_format.get_or_insert(FileFormat::Wav);
+                out_opts.sample_rate.get_or_insert(48_000);
+                out_opts.bits_per_sample.get_or_insert(24);
+                vec![
+                    eff("highpass", &["20"]),
+                    eff("silence", &["1", "0.002", "0.1%"]),
+                    eff("reverse", &[]),
+                    eff("silence", &["1", "0.002", "0.1%"]),
+                    eff("reverse", &[]),
+                    eff("norm", &["-1"]),
+                ]
+            }
+        };
+        preset_effects.append(user_effects);
+        *user_effects = preset_effects;
+    }
+}
+
 /// Parsed multi-threaded directory batch command (`unsetsox --batch ...`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BatchCommand {
@@ -43,8 +105,20 @@ pub struct BatchCommand {
     pub out_dir: PathBuf,
     pub jobs: Option<usize>,
     pub no_dither: bool,
+    pub skip_existing: bool,
+    pub preset: Option<BatchPreset>,
     pub output_opts: FileFormatOptions,
     pub effects: Vec<EffectSpec>,
+}
+
+/// Parsed multi-threaded audio quality audit command (`unsetsox audit ...`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct AuditCommand {
+    pub paths: Vec<PathBuf>,
+    pub jobs: Option<usize>,
+    pub json: bool,
+    pub strict: bool,
+    pub thresholds: AuditThresholds,
 }
 
 const KNOWN_EFFECTS: &[&str] = &[
@@ -322,6 +396,8 @@ where
     let mut out_dir: Option<PathBuf> = None;
     let mut jobs: Option<usize> = None;
     let mut no_dither = false;
+    let mut skip_existing = false;
+    let mut preset: Option<BatchPreset> = None;
     let mut output_opts = FileFormatOptions::default();
     let mut effects: Vec<EffectSpec> = Vec::new();
     let mut in_effects = false;
@@ -349,6 +425,21 @@ where
                     return Err("option --jobs must be >= 1".to_string());
                 }
                 jobs = Some(n);
+                continue;
+            }
+            if tok == "--preset" {
+                let v = iter.next().ok_or_else(|| {
+                    "option --preset requires a name (whisper|broadcast|sample)".to_string()
+                })?;
+                preset = Some(BatchPreset::parse(&v)?);
+                continue;
+            }
+            if let Some(v) = tok.strip_prefix("--preset=") {
+                preset = Some(BatchPreset::parse(v)?);
+                continue;
+            }
+            if tok == "--skip-existing" {
+                skip_existing = true;
                 continue;
             }
             if tok == "-D" || tok == "--no-dither" {
@@ -392,21 +483,162 @@ where
     }
 
     let in_dir = in_dir.ok_or_else(|| {
-        "missing <in_dir>: Usage: unsetsox --batch <in_dir> <out_dir> [--jobs N] [out-opts] [effects...]"
+        "missing <in_dir>: Usage: unsetsox --batch <in_dir> <out_dir> [--jobs N] [--preset whisper|broadcast|sample] [--skip-existing] [out-opts] [effects...]"
             .to_string()
     })?;
     let out_dir = out_dir.ok_or_else(|| {
-        "missing <out_dir>: Usage: unsetsox --batch <in_dir> <out_dir> [--jobs N] [out-opts] [effects...]"
+        "missing <out_dir>: Usage: unsetsox --batch <in_dir> <out_dir> [--jobs N] [--preset whisper|broadcast|sample] [--skip-existing] [out-opts] [effects...]"
             .to_string()
     })?;
+
+    if let Some(p) = preset {
+        p.apply(&mut output_opts, &mut effects);
+    }
 
     Ok(BatchCommand {
         in_dir,
         out_dir,
         jobs,
         no_dither,
+        skip_existing,
+        preset,
         output_opts,
         effects,
+    })
+}
+
+/// Parses `unsetsox audit <path>... [--jobs N] [--json] [--strict] [--max-tp dBTP] [--max-dc V] [--silence-db dBFS] [--min-lufs L] [--max-lufs L]`,
+/// receiving the tokens after `audit`.
+pub fn parse_audit_args<I, S>(args: I) -> std::result::Result<AuditCommand, String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let raw: Vec<String> = args.into_iter().map(|s| s.as_ref().to_string()).collect();
+    let mut iter = raw.into_iter();
+
+    let mut paths: Vec<PathBuf> = Vec::new();
+    let mut jobs: Option<usize> = None;
+    let mut json = false;
+    let mut strict = false;
+    let mut thresholds = AuditThresholds::default();
+
+    let parse_f64_opt = |flag: &str, v: &str| -> std::result::Result<f64, String> {
+        let n: f64 = v
+            .parse()
+            .map_err(|_| format!("invalid numeric value '{v}' for {flag}"))?;
+        if !n.is_finite() {
+            return Err(format!("value for {flag} must be finite"));
+        }
+        Ok(n)
+    };
+
+    while let Some(tok) = iter.next() {
+        if tok == "--json" {
+            json = true;
+            continue;
+        }
+        if tok == "--strict" {
+            strict = true;
+            continue;
+        }
+        if tok == "--jobs" || tok == "-j" {
+            let v = iter
+                .next()
+                .ok_or_else(|| format!("option {tok} requires a positive integer"))?;
+            let n: usize = v
+                .parse()
+                .map_err(|_| format!("invalid worker count '{v}' for {tok}"))?;
+            if n == 0 {
+                return Err(format!("option {tok} must be >= 1"));
+            }
+            jobs = Some(n);
+            continue;
+        }
+        if let Some(v) = tok.strip_prefix("--jobs=") {
+            let n: usize = v
+                .parse()
+                .map_err(|_| format!("invalid worker count '{v}' for --jobs"))?;
+            if n == 0 {
+                return Err("option --jobs must be >= 1".to_string());
+            }
+            jobs = Some(n);
+            continue;
+        }
+        if tok == "--max-tp" {
+            let v = iter
+                .next()
+                .ok_or_else(|| "option --max-tp requires a dBTP value".to_string())?;
+            thresholds.max_true_peak_dbtp = parse_f64_opt("--max-tp", &v)?;
+            continue;
+        }
+        if let Some(v) = tok.strip_prefix("--max-tp=") {
+            thresholds.max_true_peak_dbtp = parse_f64_opt("--max-tp", v)?;
+            continue;
+        }
+        if tok == "--max-dc" {
+            let v = iter
+                .next()
+                .ok_or_else(|| "option --max-dc requires a value in [0, 1]".to_string())?;
+            thresholds.max_dc_offset = parse_f64_opt("--max-dc", &v)?;
+            continue;
+        }
+        if let Some(v) = tok.strip_prefix("--max-dc=") {
+            thresholds.max_dc_offset = parse_f64_opt("--max-dc", v)?;
+            continue;
+        }
+        if tok == "--silence-db" {
+            let v = iter
+                .next()
+                .ok_or_else(|| "option --silence-db requires a dBFS value".to_string())?;
+            thresholds.silence_rms_db = parse_f64_opt("--silence-db", &v)?;
+            continue;
+        }
+        if let Some(v) = tok.strip_prefix("--silence-db=") {
+            thresholds.silence_rms_db = parse_f64_opt("--silence-db", v)?;
+            continue;
+        }
+        if tok == "--min-lufs" {
+            let v = iter
+                .next()
+                .ok_or_else(|| "option --min-lufs requires a LUFS value".to_string())?;
+            thresholds.min_lufs = Some(parse_f64_opt("--min-lufs", &v)?);
+            continue;
+        }
+        if let Some(v) = tok.strip_prefix("--min-lufs=") {
+            thresholds.min_lufs = Some(parse_f64_opt("--min-lufs", v)?);
+            continue;
+        }
+        if tok == "--max-lufs" {
+            let v = iter
+                .next()
+                .ok_or_else(|| "option --max-lufs requires a LUFS value".to_string())?;
+            thresholds.max_lufs = Some(parse_f64_opt("--max-lufs", &v)?);
+            continue;
+        }
+        if let Some(v) = tok.strip_prefix("--max-lufs=") {
+            thresholds.max_lufs = Some(parse_f64_opt("--max-lufs", v)?);
+            continue;
+        }
+        if tok.starts_with('-') {
+            return Err(format!("unknown audit option: '{tok}'"));
+        }
+        paths.push(PathBuf::from(tok));
+    }
+
+    if paths.is_empty() {
+        return Err(
+            "missing <path>: Usage: unsetsox audit <path>... [--jobs N] [--json] [--strict] [--max-tp dBTP] [--max-dc V] [--silence-db dBFS]"
+                .to_string(),
+        );
+    }
+
+    Ok(AuditCommand {
+        paths,
+        jobs,
+        json,
+        strict,
+        thresholds,
     })
 }
 

@@ -14,6 +14,7 @@
 
 pub mod aiff;
 pub mod atomic;
+pub mod audit;
 pub mod codec;
 pub mod combine;
 pub mod dsp;
@@ -33,6 +34,7 @@ pub mod time_effects;
 pub mod wav;
 
 pub use atomic::write_atomic_with;
+pub use audit::{audit_buffer, audit_file, AudioAuditReport, AuditIssue, AuditThresholds};
 pub use codec::{
     decode_bytes, decode_file, encode_bytes, encode_file, inspect_bytes, inspect_file,
     resolve_bytes_format, resolve_format, resolve_input_format, sniff_file_format,

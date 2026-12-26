@@ -32,8 +32,13 @@ unsetsox in.wav out.flac rate 48000 gain -3 highpass 80
 unsetsox in.wav out.wav loudnorm -14.0 -1.0
 unsetsox in.wav -n stats
 
-# Multi-threaded directory batch processing
+# Multi-threaded directory batch processing (with built-in presets & resume)
 unsetsox --batch ./in_dir ./out_dir --jobs 4 -t flac loudnorm -14.0 -1.0
+unsetsox --batch ./raw_voice ./whisper_ready --preset whisper --skip-existing
+unsetsox --batch ./raw_samples ./clean_pack --preset sample
+
+# Multi-threaded audio quality audit (clipping, True Peak, DC offset, silence, LUFS)
+unsetsox audit ./clean_pack --json --strict
 
 # Zero-temp-file stdin/stdout pipes
 unsetsox -t wav - -t wav - gain -3 < in.wav > out.wav
