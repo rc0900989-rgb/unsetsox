@@ -371,6 +371,308 @@ pub fn decode_wav_slice_f32(
     Ok(Some((out_fmt, out)))
 }
 
+/// Raw uncompressed WAV/RF64 slice bytes read in a single I/O call, ready to decode
+/// directly into an output `f32` byte buffer without intermediate `Vec<f32>` allocation.
+pub struct RawWavSlice {
+    pub raw: Vec<u8>,
+    pub encoding: Encoding,
+    pub bits_per_sample: u16,
+    pub in_channels: usize,
+    pub out_format: AudioFormat,
+    pub frames: usize,
+    pub mono: bool,
+}
+
+/// Reads a time-bounded slice from an uncompressed WAV/RF64 file into raw bytes in a single
+/// `File::seek` + `read_exact` call. Returns `Ok(None)` for non-WAV or unsupported encodings.
+pub fn read_wav_slice_raw(
+    path: &Path,
+    opts: &FileFormatOptions,
+    offset_secs: f64,
+    duration_secs: Option<f64>,
+    mono: bool,
+) -> Result<Option<RawWavSlice>> {
+    validate_slice_params(offset_secs, duration_secs)?;
+    if resolve_input_format(path, opts)? != FileFormat::Wav {
+        return Ok(None);
+    }
+
+    let mut file = File::open(path)?;
+    let layout = parse_wav_layout(&mut file)?;
+    let enc = layout.fmt.encoding;
+    let bps = layout.fmt.bits_per_sample;
+    let supported = matches!(
+        (enc, bps),
+        (Encoding::UnsignedInteger, 8)
+            | (Encoding::SignedInteger, 16 | 24 | 32)
+            | (Encoding::FloatingPoint, 32 | 64)
+    );
+    let frame_bytes = usize::from(layout.fmt.block_align);
+    let ch = usize::try_from(layout.fmt.channels)
+        .map_err(|_| CoreError::LimitExceeded("channel count overflow".to_string()))?;
+    if !supported || frame_bytes == 0 || ch == 0 {
+        return Ok(None);
+    }
+
+    let sr = f64::from(layout.fmt.sample_rate);
+    let total_frames = layout.data_bytes / (frame_bytes as u64);
+    let start_frame = ((offset_secs * sr).round() as u64).min(total_frames);
+    let avail_frames = total_frames.saturating_sub(start_frame);
+
+    let frames_u64 = match duration_secs {
+        Some(dur) => ((dur * sr).round() as u64).min(avail_frames),
+        None => avail_frames,
+    };
+    let frames = usize::try_from(frames_u64).map_err(|_| {
+        CoreError::LimitExceeded("requested slice exceeds addressable frames".to_string())
+    })?;
+
+    let out_ch = if mono && ch > 1 { 1 } else { ch };
+    let out_samples = frames
+        .checked_mul(out_ch)
+        .ok_or_else(|| CoreError::LimitExceeded("slice sample count overflow".to_string()))?;
+    if out_samples > MAX_BUFFER_SAMPLES {
+        return Err(CoreError::LimitExceeded(format!(
+            "requested slice {out_samples} samples exceeds limit {MAX_BUFFER_SAMPLES}"
+        )));
+    }
+
+    let out_format = AudioFormat {
+        sample_rate: layout.fmt.sample_rate,
+        channels: out_ch as u32,
+    };
+    if frames == 0 {
+        return Ok(Some(RawWavSlice {
+            raw: Vec::new(),
+            encoding: enc,
+            bits_per_sample: bps,
+            in_channels: ch,
+            out_format,
+            frames: 0,
+            mono,
+        }));
+    }
+
+    let seek_offset = layout
+        .data_offset
+        .checked_add(start_frame.saturating_mul(frame_bytes as u64))
+        .ok_or_else(|| CoreError::LimitExceeded("WAV seek offset overflow".to_string()))?;
+    file.seek(SeekFrom::Start(seek_offset))?;
+
+    let bytes_to_read = frames
+        .checked_mul(frame_bytes)
+        .ok_or_else(|| CoreError::LimitExceeded("WAV read byte count overflow".to_string()))?;
+    let mut raw = Vec::new();
+    raw.try_reserve_exact(bytes_to_read)
+        .map_err(|e| CoreError::LimitExceeded(format!("WAV raw alloc failed: {e}")))?;
+    raw.resize(bytes_to_read, 0u8);
+    file.read_exact(&mut raw)?;
+
+    Ok(Some(RawWavSlice {
+        raw,
+        encoding: enc,
+        bits_per_sample: bps,
+        in_channels: ch,
+        out_format,
+        frames,
+        mono,
+    }))
+}
+
+/// Decodes a [`RawWavSlice`] directly into a caller-provided little-endian `f32` byte slice
+/// (e.g. a Python `bytearray`) with zero intermediate `Vec<f32>` allocation.
+pub fn decode_raw_wav_to_f32_le_bytes(
+    slice: &RawWavSlice,
+    dst: &mut [u8],
+    channels_first: bool,
+) -> Result<()> {
+    let ch = slice.in_channels;
+    let out_ch = slice.out_format.channels as usize;
+    let frames = slice.frames;
+    let expected = frames
+        .checked_mul(out_ch)
+        .and_then(|s| s.checked_mul(4))
+        .ok_or_else(|| CoreError::LimitExceeded("output byte length overflow".to_string()))?;
+    if dst.len() != expected {
+        return Err(CoreError::InvalidInput(format!(
+            "destination buffer length {} != expected {}",
+            dst.len(),
+            expected
+        )));
+    }
+    if frames == 0 {
+        return Ok(());
+    }
+
+    const INV_U8: f32 = 1.0 / 128.0;
+    const INV_I16: f32 = 1.0 / 32_768.0;
+    const INV_I16_HALF: f32 = 0.5 / 32_768.0;
+    const INV_I24: f32 = 1.0 / 8_388_608.0;
+    const INV_I24_HALF: f32 = 0.5 / 8_388_608.0;
+    const INV_I32: f32 = 1.0 / 2_147_483_648.0;
+
+    let raw = &slice.raw;
+    let enc = slice.encoding;
+    let bps = slice.bits_per_sample;
+
+    // Fastest path: already IEEE float32, no downmix, interleaved -> straight memcpy.
+    if (!slice.mono || ch == 1)
+        && (!channels_first || out_ch <= 1)
+        && enc == Encoding::FloatingPoint
+        && bps == 32
+    {
+        dst.copy_from_slice(raw);
+        return Ok(());
+    }
+
+    // Fused stereo-to-mono direct to f32 bytes.
+    if slice.mono && ch == 2 {
+        match (enc, bps) {
+            (Encoding::SignedInteger, 16) => {
+                for (d, c) in dst.chunks_exact_mut(4).zip(raw.chunks_exact(4)) {
+                    let l = f32::from(i16::from_le_bytes([c[0], c[1]]));
+                    let r = f32::from(i16::from_le_bytes([c[2], c[3]]));
+                    d.copy_from_slice(&((l + r) * INV_I16_HALF).to_le_bytes());
+                }
+                return Ok(());
+            }
+            (Encoding::SignedInteger, 24) => {
+                for (d, c) in dst.chunks_exact_mut(4).zip(raw.chunks_exact(6)) {
+                    let l = ((i32::from(c[2]) << 24)
+                        | (i32::from(c[1]) << 16)
+                        | (i32::from(c[0]) << 8))
+                        >> 8;
+                    let r = ((i32::from(c[5]) << 24)
+                        | (i32::from(c[4]) << 16)
+                        | (i32::from(c[3]) << 8))
+                        >> 8;
+                    d.copy_from_slice(&(((l as f32) + (r as f32)) * INV_I24_HALF).to_le_bytes());
+                }
+                return Ok(());
+            }
+            (Encoding::FloatingPoint, 32) => {
+                for (d, c) in dst.chunks_exact_mut(4).zip(raw.chunks_exact(8)) {
+                    let l = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+                    let r = f32::from_le_bytes([c[4], c[5], c[6], c[7]]);
+                    d.copy_from_slice(&((l + r) * 0.5).to_le_bytes());
+                }
+                return Ok(());
+            }
+            _ => {}
+        }
+    }
+
+    // Direct interleaved output (no downmix, no transpose).
+    if (!slice.mono || ch == 1) && (!channels_first || out_ch <= 1) {
+        match (enc, bps) {
+            (Encoding::UnsignedInteger, 8) => {
+                for (d, &b) in dst.chunks_exact_mut(4).zip(raw.iter()) {
+                    d.copy_from_slice(&((f32::from(b) - 128.0) * INV_U8).to_le_bytes());
+                }
+                return Ok(());
+            }
+            (Encoding::SignedInteger, 16) => {
+                for (d, c) in dst.chunks_exact_mut(4).zip(raw.chunks_exact(2)) {
+                    let v = f32::from(i16::from_le_bytes([c[0], c[1]])) * INV_I16;
+                    d.copy_from_slice(&v.to_le_bytes());
+                }
+                return Ok(());
+            }
+            (Encoding::SignedInteger, 24) => {
+                for (d, c) in dst.chunks_exact_mut(4).zip(raw.chunks_exact(3)) {
+                    let v = ((i32::from(c[2]) << 24)
+                        | (i32::from(c[1]) << 16)
+                        | (i32::from(c[0]) << 8))
+                        >> 8;
+                    d.copy_from_slice(&((v as f32) * INV_I24).to_le_bytes());
+                }
+                return Ok(());
+            }
+            (Encoding::SignedInteger, 32) => {
+                for (d, c) in dst.chunks_exact_mut(4).zip(raw.chunks_exact(4)) {
+                    let v = (i32::from_le_bytes([c[0], c[1], c[2], c[3]]) as f32) * INV_I32;
+                    d.copy_from_slice(&v.to_le_bytes());
+                }
+                return Ok(());
+            }
+            (Encoding::FloatingPoint, 64) => {
+                for (d, c) in dst.chunks_exact_mut(4).zip(raw.chunks_exact(8)) {
+                    let v =
+                        f64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]) as f32;
+                    d.copy_from_slice(&v.to_le_bytes());
+                }
+                return Ok(());
+            }
+            _ => {}
+        }
+    }
+
+    // General fallback (planar transpose or >2ch mono downmix).
+    let total_in = frames
+        .checked_mul(ch)
+        .ok_or_else(|| CoreError::LimitExceeded("WAV sample count overflow".to_string()))?;
+    let mut tmp = Vec::new();
+    tmp.try_reserve_exact(total_in)
+        .map_err(|e| CoreError::LimitExceeded(format!("WAV decode alloc failed: {e}")))?;
+    tmp.resize(total_in, 0.0_f32);
+    match (enc, bps) {
+        (Encoding::UnsignedInteger, 8) => {
+            for (d, &b) in tmp.iter_mut().zip(raw.iter()) {
+                *d = (f32::from(b) - 128.0) * INV_U8;
+            }
+        }
+        (Encoding::SignedInteger, 16) => {
+            for (d, c) in tmp.iter_mut().zip(raw.chunks_exact(2)) {
+                *d = f32::from(i16::from_le_bytes([c[0], c[1]])) * INV_I16;
+            }
+        }
+        (Encoding::SignedInteger, 24) => {
+            for (d, c) in tmp.iter_mut().zip(raw.chunks_exact(3)) {
+                let v =
+                    ((i32::from(c[2]) << 24) | (i32::from(c[1]) << 16) | (i32::from(c[0]) << 8))
+                        >> 8;
+                *d = (v as f32) * INV_I24;
+            }
+        }
+        (Encoding::SignedInteger, 32) => {
+            for (d, c) in tmp.iter_mut().zip(raw.chunks_exact(4)) {
+                *d = (i32::from_le_bytes([c[0], c[1], c[2], c[3]]) as f32) * INV_I32;
+            }
+        }
+        (Encoding::FloatingPoint, 32) => {
+            for (d, c) in tmp.iter_mut().zip(raw.chunks_exact(4)) {
+                *d = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+            }
+        }
+        (Encoding::FloatingPoint, 64) => {
+            for (d, c) in tmp.iter_mut().zip(raw.chunks_exact(8)) {
+                *d = f64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]) as f32;
+            }
+        }
+        _ => {}
+    }
+
+    if slice.mono && ch > 1 {
+        let inv_ch = 1.0_f32 / (ch as f32);
+        for (d, frame) in dst.chunks_exact_mut(4).zip(tmp.chunks_exact(ch)) {
+            let mut sum = 0.0_f32;
+            for &s in frame {
+                sum += s;
+            }
+            d.copy_from_slice(&(sum * inv_ch).to_le_bytes());
+        }
+    } else {
+        let mut pos = 0usize;
+        for c in 0..out_ch {
+            for f in 0..frames {
+                dst[pos..pos + 4].copy_from_slice(&tmp[f * out_ch + c].to_le_bytes());
+                pos += 4;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Decodes a time-bounded slice `[offset_secs, offset_secs + duration_secs)` from in-memory bytes.
 pub fn decode_bytes_slice(
     data: &[u8],
@@ -559,6 +861,181 @@ pub fn split_silence(
     for (index, (start_frame, end_frame)) in padded.into_iter().enumerate() {
         let seg_slice = &samples[start_frame * ch..end_frame * ch];
         let (peak_db, rms_db) = measure_segment_stats(seg_slice);
+        let start_secs = (start_frame as f64) / sr;
+        let end_secs = (end_frame as f64) / sr;
+        out.push(SilenceSegment {
+            index,
+            start_frame,
+            end_frame,
+            start_secs,
+            end_secs,
+            duration_secs: end_secs - start_secs,
+            peak_db,
+            rms_db,
+        });
+    }
+
+    Ok(out)
+}
+
+/// Fast single-precision (`f32`) windowed RMS silence segmentation, avoiding `f64` allocation
+/// on AI/Python preprocessing paths.
+pub fn split_silence_f32(
+    samples: &[f32],
+    fmt: AudioFormat,
+    cfg: &SplitSilenceConfig,
+) -> Result<Vec<SilenceSegment>> {
+    if !cfg.threshold_db.is_finite() {
+        return Err(CoreError::InvalidInput(
+            "threshold_db must be finite".to_string(),
+        ));
+    }
+    if !cfg.min_silence_secs.is_finite() || cfg.min_silence_secs < 0.0 {
+        return Err(CoreError::InvalidInput(
+            "min_silence_secs must be finite and >= 0".to_string(),
+        ));
+    }
+    if !cfg.min_speech_secs.is_finite() || cfg.min_speech_secs < 0.0 {
+        return Err(CoreError::InvalidInput(
+            "min_speech_secs must be finite and >= 0".to_string(),
+        ));
+    }
+    if !cfg.keep_silence_secs.is_finite() || cfg.keep_silence_secs < 0.0 {
+        return Err(CoreError::InvalidInput(
+            "keep_silence_secs must be finite and >= 0".to_string(),
+        ));
+    }
+    if !cfg.frame_ms.is_finite() || cfg.frame_ms <= 0.0 {
+        return Err(CoreError::InvalidInput(
+            "frame_ms must be finite and > 0".to_string(),
+        ));
+    }
+    if !cfg.hop_ms.is_finite() || cfg.hop_ms <= 0.0 {
+        return Err(CoreError::InvalidInput(
+            "hop_ms must be finite and > 0".to_string(),
+        ));
+    }
+
+    let ch = fmt.channels as usize;
+    if samples.is_empty() || ch == 0 || fmt.sample_rate == 0 {
+        return Ok(Vec::new());
+    }
+    let total_frames = samples.len() / ch;
+    let sr = f64::from(fmt.sample_rate);
+    let win_frames = ((cfg.frame_ms * sr / 1000.0).round() as usize).max(1);
+    let hop_frames = ((cfg.hop_ms * sr / 1000.0).round() as usize).max(1);
+    let thresh_sq = 10.0_f64.powf(cfg.threshold_db / 10.0) as f32;
+
+    let mut win_starts: Vec<usize> = Vec::with_capacity(total_frames / hop_frames + 1);
+    let mut win_active: Vec<bool> = Vec::with_capacity(total_frames / hop_frames + 1);
+    let mut pos = 0usize;
+    while pos < total_frames {
+        let end = (pos + win_frames).min(total_frames);
+        let slice = &samples[pos * ch..end * ch];
+        let mut s0 = 0.0_f32;
+        let mut s1 = 0.0_f32;
+        let mut s2 = 0.0_f32;
+        let mut s3 = 0.0_f32;
+        let chunks = slice.chunks_exact(4);
+        let rem = chunks.remainder();
+        for c in chunks {
+            s0 += c[0] * c[0];
+            s1 += c[1] * c[1];
+            s2 += c[2] * c[2];
+            s3 += c[3] * c[3];
+        }
+        let mut sum_sq = (s0 + s1) + (s2 + s3);
+        for &s in rem {
+            sum_sq += s * s;
+        }
+        let mean_sq = if slice.is_empty() {
+            0.0_f32
+        } else {
+            sum_sq / (slice.len() as f32)
+        };
+        win_starts.push(pos);
+        win_active.push(mean_sq >= thresh_sq);
+        pos = pos.saturating_add(hop_frames);
+    }
+
+    let mut raw_intervals: Vec<(usize, usize)> = Vec::new();
+    let mut in_seg = false;
+    let mut seg_start = 0usize;
+    for (idx, &active) in win_active.iter().enumerate() {
+        if active && !in_seg {
+            seg_start = win_starts[idx];
+            in_seg = true;
+        } else if !active && in_seg {
+            raw_intervals.push((seg_start, win_starts[idx].min(total_frames)));
+            in_seg = false;
+        }
+    }
+    if in_seg {
+        raw_intervals.push((seg_start, total_frames));
+    }
+    if raw_intervals.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let min_silence_frames = (cfg.min_silence_secs * sr).round() as usize;
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(raw_intervals.len());
+    for (s, e) in raw_intervals {
+        if let Some(last) = merged.last_mut() {
+            if s.saturating_sub(last.1) < min_silence_frames {
+                last.1 = last.1.max(e);
+                continue;
+            }
+        }
+        merged.push((s, e));
+    }
+
+    let min_speech_frames = (cfg.min_speech_secs * sr).round() as usize;
+    merged.retain(|&(s, e)| e.saturating_sub(s) >= min_speech_frames);
+    if merged.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let pad_frames = (cfg.keep_silence_secs * sr).round() as usize;
+    let mut padded: Vec<(usize, usize)> = Vec::with_capacity(merged.len());
+    for i in 0..merged.len() {
+        let (s, e) = merged[i];
+        let prev_limit = if i == 0 {
+            0
+        } else {
+            let prev_end = merged[i - 1].1;
+            prev_end + (s.saturating_sub(prev_end)) / 2
+        };
+        let next_limit = if i + 1 == merged.len() {
+            total_frames
+        } else {
+            let next_start = merged[i + 1].0;
+            e + (next_start.saturating_sub(e)) / 2
+        };
+        padded.push((
+            s.saturating_sub(pad_frames).max(prev_limit),
+            e.saturating_add(pad_frames).min(next_limit),
+        ));
+    }
+
+    let mut out = Vec::with_capacity(padded.len());
+    for (index, (start_frame, end_frame)) in padded.into_iter().enumerate() {
+        let seg_slice = &samples[start_frame * ch..end_frame * ch];
+        let mut peak = 0.0_f32;
+        let mut sum_sq = 0.0_f64;
+        for &s in seg_slice {
+            let a = s.abs();
+            if a > peak {
+                peak = a;
+            }
+            let sf = f64::from(s);
+            sum_sq += sf * sf;
+        }
+        let peak_db = linear_to_db(f64::from(peak));
+        let rms_db = if seg_slice.is_empty() {
+            f64::NEG_INFINITY
+        } else {
+            linear_to_db((sum_sq / (seg_slice.len() as f64)).sqrt())
+        };
         let start_secs = (start_frame as f64) / sr;
         let end_secs = (end_frame as f64) / sr;
         out.push(SilenceSegment {

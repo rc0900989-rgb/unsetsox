@@ -12,6 +12,8 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
 
 use pyo3::exceptions::{PyImportError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
@@ -19,10 +21,11 @@ use pyo3::types::{PyAny, PyByteArray, PyBytes, PyDict, PyList, PyTuple};
 
 use unsetsox_core::{
     audit_buffer, audit_file, build_effect, decode_bytes, decode_bytes_slice, decode_file,
-    decode_file_slice, decode_wav_slice_f32, encode_bytes, encode_file, extract_segments,
-    inspect_bytes, inspect_file, measure_loudness, resample_interleaved_f32, split_silence,
+    decode_file_slice, decode_raw_wav_to_f32_le_bytes, decode_wav_slice_f32, encode_bytes,
+    encode_file, extract_segments, inspect_bytes, inspect_file, measure_loudness,
+    read_wav_slice_raw, resample_interleaved_f32, split_silence, split_silence_f32,
     AudioAuditReport, AudioBuffer, AudioFormat, AudioMetadata, AuditThresholds, CoreError,
-    EffectChain, FileFormat, FileFormatOptions, SilenceSegment, SplitSilenceConfig,
+    EffectChain, FileFormat, FileFormatOptions, RawWavSlice, SilenceSegment, SplitSilenceConfig,
 };
 
 const KNOWN_EFFECTS: &[&str] = &[
@@ -342,6 +345,37 @@ fn f32_slice_to_numpy<'py>(
             }
         }
         Ok(())
+    })?;
+    let kwargs = PyDict::new(py);
+    kwargs.set_item("dtype", "<f4")?;
+    let flat = np.call_method("frombuffer", (py_buf,), Some(&kwargs))?;
+
+    if channels == 1 && !channels_first {
+        let shape = PyTuple::new(py, [frames])?;
+        flat.call_method1("reshape", (shape,))
+    } else if channels_first {
+        let shape = PyTuple::new(py, [ch, frames])?;
+        flat.call_method1("reshape", (shape,))
+    } else {
+        let shape = PyTuple::new(py, [frames, ch])?;
+        flat.call_method1("reshape", (shape,))
+    }
+}
+
+/// Decodes a [`RawWavSlice`] directly into a Python `bytearray` with zero intermediate
+/// `Vec<f32>` or `Vec<u8>` allocation, returning a writable C-contiguous NumPy `ndarray`.
+fn raw_wav_slice_to_numpy<'py>(
+    py: Python<'py>,
+    slice: &RawWavSlice,
+    channels_first: bool,
+) -> PyResult<Bound<'py, PyAny>> {
+    let np = import_numpy(py)?;
+    let channels = slice.out_format.channels;
+    let ch = channels as usize;
+    let frames = slice.frames;
+    let byte_len = frames.saturating_mul(ch).saturating_mul(4);
+    let py_buf = PyByteArray::new_with(py, byte_len, |dst: &mut [u8]| -> PyResult<()> {
+        decode_raw_wav_to_f32_le_bytes(slice, dst, channels_first).map_err(core_err_to_py)
     })?;
     let kwargs = PyDict::new(py);
     kwargs.set_item("dtype", "<f4")?;
@@ -680,47 +714,67 @@ fn load<'py>(
     let dt = ArrayDtype::parse(dtype)?;
     let _ = import_numpy(py)?;
 
-    // Fast path for float32 WAV/RF64 loads without custom SoX effects: direct single-read
-    // WAV->f32 decode, optional fused mono downmix, cached SIMD polyphase f32 resampling,
-    // and direct write into Python bytearray (zero f64 or Vec<u8> intermediates).
+    // Fast path for float32 WAV/RF64 loads without custom SoX effects:
+    // - When no resampling is needed (`sr` is None): read raw WAV slice with GIL released and
+    //   decode directly into Python `bytearray` (zero intermediate `Vec<f32>` or `Vec<u8>`).
+    // - When resampling is needed: single-read WAV->f32 decode + cached SIMD f32 polyphase resampler.
     if matches!(dt, ArrayDtype::Float32) && effects.is_none() {
-        let fast = py
-            .allow_threads(
-                || -> std::result::Result<Option<(Vec<f32>, usize, AudioFormat)>, CoreError> {
-                    let Some((mut fmt, mut samples)) = decode_wav_slice_f32(
+        if sr.is_none() {
+            let raw_opt = py
+                .allow_threads(|| {
+                    read_wav_slice_raw(
                         Path::new(path),
                         &FileFormatOptions::default(),
                         offset,
                         duration,
                         mono,
-                    )?
-                    else {
-                        return Ok(None);
-                    };
-                    if let Some(target_sr) = sr {
-                        if target_sr != fmt.sample_rate {
-                            samples = resample_interleaved_f32(
-                                &samples,
-                                fmt.channels as usize,
-                                fmt.sample_rate,
-                                target_sr,
-                            )?;
-                            fmt.sample_rate = target_sr;
+                    )
+                })
+                .map_err(core_err_to_py)?;
+            if let Some(raw_slice) = raw_opt {
+                let sample_rate = raw_slice.out_format.sample_rate;
+                let arr = raw_wav_slice_to_numpy(py, &raw_slice, channels_first)?;
+                return Ok((arr, sample_rate));
+            }
+        } else {
+            let fast = py
+                .allow_threads(
+                    || -> std::result::Result<Option<(Vec<f32>, usize, AudioFormat)>, CoreError> {
+                        let Some((mut fmt, mut samples)) = decode_wav_slice_f32(
+                            Path::new(path),
+                            &FileFormatOptions::default(),
+                            offset,
+                            duration,
+                            mono,
+                        )?
+                        else {
+                            return Ok(None);
+                        };
+                        if let Some(target_sr) = sr {
+                            if target_sr != fmt.sample_rate {
+                                samples = resample_interleaved_f32(
+                                    &samples,
+                                    fmt.channels as usize,
+                                    fmt.sample_rate,
+                                    target_sr,
+                                )?;
+                                fmt.sample_rate = target_sr;
+                            }
                         }
-                    }
-                    let frames = if fmt.channels > 0 {
-                        samples.len() / (fmt.channels as usize)
-                    } else {
-                        0
-                    };
-                    Ok(Some((samples, frames, fmt)))
-                },
-            )
-            .map_err(core_err_to_py)?;
+                        let frames = if fmt.channels > 0 {
+                            samples.len() / (fmt.channels as usize)
+                        } else {
+                            0
+                        };
+                        Ok(Some((samples, frames, fmt)))
+                    },
+                )
+                .map_err(core_err_to_py)?;
 
-        if let Some((samples, frames, fmt)) = fast {
-            let arr = f32_slice_to_numpy(py, &samples, frames, fmt.channels, channels_first)?;
-            return Ok((arr, fmt.sample_rate));
+            if let Some((samples, frames, fmt)) = fast {
+                let arr = f32_slice_to_numpy(py, &samples, frames, fmt.channels, channels_first)?;
+                return Ok((arr, fmt.sample_rate));
+            }
         }
     }
 
@@ -795,6 +849,161 @@ fn load_bytes<'py>(
 
     let arr = bytes_to_numpy(py, &raw, frames, fmt.channels, dt, channels_first)?;
     Ok((arr, fmt.sample_rate))
+}
+
+enum BatchLoadedItem {
+    F32(Vec<f32>, usize, AudioFormat),
+    Raw(Vec<u8>, usize, AudioFormat),
+}
+
+/// Loads a batch of audio files in parallel across native Rust worker threads (GIL released),
+/// preserving input order and returning `list[tuple[np.ndarray, int]]`.
+#[pyfunction]
+#[pyo3(signature = (
+    paths,
+    sr = None,
+    mono = false,
+    offset = 0.0,
+    duration = None,
+    dtype = "float32",
+    channels_first = false,
+    jobs = None
+))]
+#[allow(clippy::too_many_arguments)]
+fn load_batch<'py>(
+    py: Python<'py>,
+    paths: Vec<String>,
+    sr: Option<u32>,
+    mono: bool,
+    offset: f64,
+    duration: Option<f64>,
+    dtype: &str,
+    channels_first: bool,
+    jobs: Option<usize>,
+) -> PyResult<Bound<'py, PyList>> {
+    let dt = ArrayDtype::parse(dtype)?;
+    let _ = import_numpy(py)?;
+    if paths.is_empty() {
+        return Ok(PyList::empty(py));
+    }
+
+    let default_jobs = std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(4);
+    let worker_count = jobs.unwrap_or(default_jobs).clamp(1, paths.len());
+
+    let loaded: Vec<BatchLoadedItem> = py
+        .allow_threads(|| -> std::result::Result<Vec<BatchLoadedItem>, CoreError> {
+            let next_idx = AtomicUsize::new(0);
+            let slots: Mutex<Vec<Option<BatchLoadedItem>>> =
+                Mutex::new((0..paths.len()).map(|_| None).collect());
+            let first_err: Mutex<Option<CoreError>> = Mutex::new(None);
+
+            std::thread::scope(|scope| {
+                for _ in 0..worker_count {
+                    scope.spawn(|| loop {
+                        if first_err.lock().map(|g| g.is_some()).unwrap_or(false) {
+                            break;
+                        }
+                        let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                        if idx >= paths.len() {
+                            break;
+                        }
+                        let path = Path::new(&paths[idx]);
+                        let res = (|| -> std::result::Result<BatchLoadedItem, CoreError> {
+                            if matches!(dt, ArrayDtype::Float32) {
+                                if let Some((mut fmt, mut samples)) = decode_wav_slice_f32(
+                                    path,
+                                    &FileFormatOptions::default(),
+                                    offset,
+                                    duration,
+                                    mono,
+                                )? {
+                                    if let Some(target_sr) = sr {
+                                        if target_sr != fmt.sample_rate {
+                                            samples = resample_interleaved_f32(
+                                                &samples,
+                                                fmt.channels as usize,
+                                                fmt.sample_rate,
+                                                target_sr,
+                                            )?;
+                                            fmt.sample_rate = target_sr;
+                                        }
+                                    }
+                                    let frames = if fmt.channels > 0 {
+                                        samples.len() / (fmt.channels as usize)
+                                    } else {
+                                        0
+                                    };
+                                    return Ok(BatchLoadedItem::F32(samples, frames, fmt));
+                                }
+                            }
+                            let (_, buffer) = decode_file_slice(
+                                path,
+                                &FileFormatOptions::default(),
+                                offset,
+                                duration,
+                            )?;
+                            let target_ch = if mono { Some(1) } else { None };
+                            let processed = apply_post_format_overrides(buffer, sr, target_ch)?;
+                            let fmt = processed.format();
+                            let frames = processed.frames();
+                            let raw = pack_buffer_bytes(&processed, dt, channels_first);
+                            Ok(BatchLoadedItem::Raw(raw, frames, fmt))
+                        })();
+
+                        match res {
+                            Ok(item) => {
+                                if let Ok(mut guard) = slots.lock() {
+                                    guard[idx] = Some(item);
+                                }
+                            }
+                            Err(err) => {
+                                if let Ok(mut guard) = first_err.lock() {
+                                    if guard.is_none() {
+                                        *guard = Some(err);
+                                    }
+                                }
+                                break;
+                            }
+                        }
+                    });
+                }
+            });
+
+            if let Ok(mut err_guard) = first_err.lock() {
+                if let Some(err) = err_guard.take() {
+                    return Err(err);
+                }
+            }
+
+            let mut out = Vec::with_capacity(paths.len());
+            if let Ok(mut guard) = slots.lock() {
+                for slot in guard.iter_mut() {
+                    if let Some(item) = slot.take() {
+                        out.push(item);
+                    }
+                }
+            }
+            Ok(out)
+        })
+        .map_err(core_err_to_py)?;
+
+    let py_list = PyList::empty(py);
+    for item in loaded {
+        let (arr, out_sr) = match item {
+            BatchLoadedItem::F32(samples, frames, fmt) => (
+                f32_slice_to_numpy(py, &samples, frames, fmt.channels, channels_first)?,
+                fmt.sample_rate,
+            ),
+            BatchLoadedItem::Raw(raw, frames, fmt) => (
+                bytes_to_numpy(py, &raw, frames, fmt.channels, dt, channels_first)?,
+                fmt.sample_rate,
+            ),
+        };
+        py_list.append((arr, out_sr))?;
+    }
+    Ok(py_list)
 }
 
 /// Saves a NumPy `ndarray` or PyTorch `Tensor` atomically to an audio file (WAV, FLAC, AIFF, RAW).
@@ -945,6 +1154,64 @@ fn py_split_silence<'py>(
         frame_ms,
         hop_ms,
     };
+
+    // Fast f32 path for WAV/RF64 when not exporting files to disk: avoids f64 buffers entirely.
+    if matches!(dt, ArrayDtype::Float32) && out_dir.is_none() {
+        type FastSplitResult = (AudioFormat, Vec<f32>, Vec<SilenceSegment>);
+        let fast = py
+            .allow_threads(
+                || -> std::result::Result<Option<FastSplitResult>, CoreError> {
+                    let Some((mut fmt, mut samples)) = decode_wav_slice_f32(
+                        Path::new(path),
+                        &FileFormatOptions::default(),
+                        0.0,
+                        None,
+                        mono,
+                    )?
+                    else {
+                        return Ok(None);
+                    };
+                    if let Some(target_sr) = sr {
+                        if target_sr != fmt.sample_rate {
+                            samples = resample_interleaved_f32(
+                                &samples,
+                                fmt.channels as usize,
+                                fmt.sample_rate,
+                                target_sr,
+                            )?;
+                            fmt.sample_rate = target_sr;
+                        }
+                    }
+                    let segments = split_silence_f32(&samples, fmt, &cfg)?;
+                    Ok(Some((fmt, samples, segments)))
+                },
+            )
+            .map_err(core_err_to_py)?;
+
+        if let Some((fmt, samples, segments)) = fast {
+            let ch = fmt.channels as usize;
+            let py_list = PyList::empty(py);
+            for seg in segments {
+                let audio_arr = if include_audio {
+                    let frames = seg.end_frame.saturating_sub(seg.start_frame);
+                    let slice = &samples[seg.start_frame * ch..seg.end_frame * ch];
+                    Some(f32_slice_to_numpy(
+                        py,
+                        slice,
+                        frames,
+                        fmt.channels,
+                        channels_first,
+                    )?)
+                } else {
+                    None
+                };
+                let dict =
+                    segment_to_dict(py, &seg, fmt.sample_rate, fmt.channels, audio_arr, None)?;
+                py_list.append(dict)?;
+            }
+            return Ok(py_list);
+        }
+    }
 
     type PackedAudio = (Vec<u8>, usize);
     type SplitFileEntry = (SilenceSegment, Option<PackedAudio>, Option<PathBuf>);
@@ -1244,6 +1511,7 @@ fn unsetsox(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(loudnorm, m)?)?;
     m.add_function(wrap_pyfunction!(load, m)?)?;
     m.add_function(wrap_pyfunction!(load_bytes, m)?)?;
+    m.add_function(wrap_pyfunction!(load_batch, m)?)?;
     m.add_function(wrap_pyfunction!(save, m)?)?;
     m.add_function(wrap_pyfunction!(process_array, m)?)?;
     m.add_function(wrap_pyfunction!(py_split_silence, m)?)?;

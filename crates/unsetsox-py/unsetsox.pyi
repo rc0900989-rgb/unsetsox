@@ -150,6 +150,19 @@ def load_bytes(
     """Load in-memory audio bytes directly into a NumPy `ndarray` with zero temporary files."""
     ...
 
+def load_batch(
+    paths: Sequence[str],
+    sr: Optional[int] = None,
+    mono: bool = False,
+    offset: float = 0.0,
+    duration: Optional[float] = None,
+    dtype: DtypeSpec = "float32",
+    channels_first: bool = False,
+    jobs: Optional[int] = None,
+) -> List[Tuple[Any, int]]:
+    """Load a batch of audio files in parallel across native Rust threads (GIL released), preserving order."""
+    ...
+
 def save(
     path: str,
     samples: Any,

@@ -204,6 +204,12 @@ def test_numpy_load_slice_save_and_process_array(tmp_path: Path) -> None:
     assert saved["channels"] == 1
     assert unsetsox.info(str(out_flac))["format"] == "flac"
 
+    # 6. load_batch() parallel multi-file loader preserves order
+    batch = unsetsox.load_batch([str(in_wav), str(out_flac)], sr=16000, mono=True, jobs=2)
+    assert len(batch) == 2
+    assert batch[0][1] == 16000 and batch[1][1] == 16000
+    assert batch[0][0].dtype == np.float32 and batch[1][0].dtype == np.float32
+
 
 def test_split_silence_file_and_array(tmp_path: Path) -> None:
     np = pytest.importorskip("numpy")

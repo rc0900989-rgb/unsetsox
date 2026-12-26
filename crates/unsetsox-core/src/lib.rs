@@ -49,7 +49,8 @@ pub use loudnorm::{measure_loudness, LoudnessReport, LoudnormEffect};
 pub use pipeline::AudioBuffer;
 pub use pro_effects::{CompandEffect, DcshiftEffect, DitherEffect};
 pub use segment::{
-    decode_bytes_slice, decode_file_slice, decode_wav_slice_f32, extract_segments, split_silence,
+    decode_bytes_slice, decode_file_slice, decode_raw_wav_to_f32_le_bytes, decode_wav_slice_f32,
+    extract_segments, read_wav_slice_raw, split_silence, split_silence_f32, RawWavSlice,
     SilenceSegment, SplitSilenceConfig,
 };
 pub use spectrogram::{encode_png_rgb, fft_radix2, SpectrogramEffect};

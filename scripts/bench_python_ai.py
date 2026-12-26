@@ -208,7 +208,21 @@ def run_benchmarks(repeats: int, long_secs: float, threads: int, keep_fixtures: 
             row4["librosa (load+split)"] = _measure(_librosa_e2e_split, repeats)
         results.append(row4)
 
-        # 5. Multi-threaded GIL-release scaling
+        # 5. Native Rust Parallel Batch Loader (16 x 30s WAV -> 16k mono Whisper prep)
+        batch_paths = [str(clip_path)] * 16
+        row5: dict[str, Any] = {"task": "Batch Whisper prep (16 x 30s -> 16k mono)"}
+        row5["unsetsox"] = _measure(
+            lambda: unsetsox.load_batch(batch_paths, sr=16_000, mono=True, dtype="float32"),
+            max(2, repeats // 2),
+        )
+        if librosa is not None:
+            row5["librosa"] = _measure(
+                lambda: [librosa.load(p, sr=16_000, mono=True) for p in batch_paths],
+                max(2, repeats // 2),
+            )
+        results.append(row5)
+
+        # 6. Multi-threaded GIL-release scaling + Audio Quality SNR check
         n_jobs = threads * 2
 
         def _serial_batch() -> None:
@@ -226,7 +240,7 @@ def run_benchmarks(repeats: int, long_secs: float, threads: int, keep_fixtures: 
 
         serial_m = _measure(_serial_batch, max(2, repeats // 2))
         threaded_m = _measure(_threaded_batch, max(2, repeats // 2))
-        scaling = {
+        scaling: dict[str, Any] = {
             "threads": threads,
             "jobs": n_jobs,
             "serial_median_ms": serial_m["median_ms"],
@@ -235,6 +249,20 @@ def run_benchmarks(repeats: int, long_secs: float, threads: int, keep_fixtures: 
             if threaded_m["median_ms"] > 0
             else 0.0,
         }
+
+        if librosa is not None:
+            y_u, _ = unsetsox.load(str(clip_path), sr=16_000, mono=True, dtype="float32")
+            y_l, _ = librosa.load(str(clip_path), sr=16_000, mono=True)
+            n = min(len(y_u), len(y_l))
+            # Skip tiny edge transient (64 samples) when measuring steady-state SNR.
+            u_mid = y_u[64 : n - 64].astype(np.float64)
+            l_mid = y_l[64 : n - 64].astype(np.float64)
+            sig_pow = float(np.mean(l_mid * l_mid))
+            err_pow = float(np.mean((u_mid - l_mid) ** 2))
+            snr_db = 10.0 * math.log10(sig_pow / err_pow) if err_pow > 0 else float("inf")
+            corr = float(np.corrcoef(u_mid, l_mid)[0, 1])
+            scaling["resample_snr_vs_librosa_db"] = round(snr_db, 2)
+            scaling["resample_corr_vs_librosa"] = round(corr, 6)
 
         env_info = {
             "python": platform.python_version(),
@@ -293,6 +321,12 @@ def _print_markdown(report: dict[str, Any]) -> None:
         f"1 thread = `{g['serial_median_ms']:.1f} ms` vs {g['threads']} threads = "
         f"`{g['threaded_median_ms']:.1f} ms` (**{g['speedup']:.2f}x**)"
     )
+    if "resample_snr_vs_librosa_db" in g:
+        print(
+            f"**Resample fidelity vs librosa (`soxr_hq`)**: "
+            f"SNR = `{g['resample_snr_vs_librosa_db']:.2f} dB`, "
+            f"Pearson r = `{g['resample_corr_vs_librosa']:.6f}`"
+        )
 
     if sf is None or librosa is None:
         missing = [name for name, mod in [("soundfile", sf), ("librosa", librosa)] if mod is None]
