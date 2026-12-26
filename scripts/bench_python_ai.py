@@ -1,0 +1,330 @@
+#!/usr/bin/env python3
+"""Reproducible benchmark comparing `unsetsox` against `soundfile` and `librosa`.
+
+Measures median wall-clock latency (ms) and peak Python heap allocation (`tracemalloc`, MiB)
+across common AI/speech/audio workloads:
+  1. Full decode (48 kHz stereo WAV -> float32 NumPy array)
+  2. Whisper-style prep (48 kHz stereo -> 16 kHz mono float32)
+  3. Mid-file slice load (5.0 s from the middle of a long WAV -> 16 kHz mono)
+  4. Silence segmentation (30 s multi-utterance WAV)
+  5. Multi-threaded scaling (4 threads in ThreadPoolExecutor — verifies GIL release)
+
+Usage:
+    python scripts/bench_python_ai.py
+    python scripts/bench_python_ai.py --repeats 5 --long-secs 300 --json bench.json
+"""
+
+from __future__ import annotations
+
+import argparse
+import gc
+import json
+import math
+import os
+import platform
+import statistics
+import struct
+import sys
+import tempfile
+import time
+import tracemalloc
+import wave
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from typing import Any, Callable, Optional
+
+import numpy as np
+import unsetsox
+
+try:
+    import soundfile as sf  # type: ignore[import-untyped]
+except ImportError:
+    sf = None
+
+try:
+    import librosa  # type: ignore[import-untyped]
+except ImportError:
+    librosa = None
+
+
+def _write_segmented_wav(path: Path, sr: int = 48_000, channels: int = 2, total_secs: float = 30.0) -> None:
+    """Synthesizes deterministic speech-like bursts separated by 0.5 s silence gaps."""
+    total_frames = int(round(sr * total_secs))
+    t = np.arange(total_frames, dtype=np.float64) / sr
+    # Multi-harmonic tone modulated into 2.0 s active bursts + 0.5 s silence (2.5 s cycle)
+    cycle = np.mod(t, 2.5)
+    active = (cycle >= 0.25) & (cycle < 2.25)
+    sig = (
+        0.35 * np.sin(2.0 * math.pi * 220.0 * t)
+        + 0.20 * np.sin(2.0 * math.pi * 440.0 * t)
+        + 0.10 * np.sin(2.0 * math.pi * 880.0 * t)
+    ) * active
+    pcm = np.clip(np.round(sig * 32767.0), -32768, 32767).astype("<i2")
+    if channels > 1:
+        pcm = np.repeat(pcm[:, None], channels, axis=1)
+
+    with wave.open(str(path), "wb") as w:
+        w.setnchannels(channels)
+        w.setsampwidth(2)
+        w.setframerate(sr)
+        w.writeframes(pcm.tobytes())
+
+
+def _write_long_wav(path: Path, sr: int = 48_000, channels: int = 2, total_secs: float = 300.0) -> None:
+    """Writes a large WAV quickly by repeating a 5-second PCM block."""
+    block_secs = 5.0
+    block_frames = int(round(sr * block_secs))
+    t = np.arange(block_frames, dtype=np.float64) / sr
+    sig = 0.4 * np.sin(2.0 * math.pi * 440.0 * t)
+    pcm = np.clip(np.round(sig * 32767.0), -32768, 32767).astype("<i2")
+    if channels > 1:
+        pcm = np.repeat(pcm[:, None], channels, axis=1)
+    block_bytes = pcm.tobytes()
+
+    repeats = max(1, int(round(total_secs / block_secs)))
+    with wave.open(str(path), "wb") as w:
+        w.setnchannels(channels)
+        w.setsampwidth(2)
+        w.setframerate(sr)
+        for _ in range(repeats):
+            w.writeframes(block_bytes)
+
+
+def _measure(fn: Callable[[], Any], repeats: int) -> dict[str, float]:
+    """Runs 1 warmup + `repeats` timed iterations and captures peak Python heap (MiB)."""
+    _ = fn()
+    gc.collect()
+
+    times_ms: list[float] = []
+    peak_mib = 0.0
+    for i in range(repeats):
+        if i == 0:
+            tracemalloc.start()
+        t0 = time.perf_counter()
+        _ = fn()
+        dt_ms = (time.perf_counter() - t0) * 1000.0
+        if i == 0:
+            _, peak_bytes = tracemalloc.get_traced_memory()
+            tracemalloc.stop()
+            peak_mib = peak_bytes / (1024.0 * 1024.0)
+        times_ms.append(dt_ms)
+
+    return {
+        "median_ms": statistics.median(times_ms),
+        "min_ms": min(times_ms),
+        "peak_py_mib": peak_mib,
+    }
+
+
+def _fmt_ratio(base_ms: Optional[float], other_ms: Optional[float]) -> str:
+    if base_ms is None or other_ms is None or base_ms <= 0.0:
+        return "—"
+    return f"{other_ms / base_ms:.2f}x"
+
+
+def run_benchmarks(repeats: int, long_secs: float, threads: int, keep_fixtures: bool) -> dict[str, Any]:
+    tmp_ctx = tempfile.TemporaryDirectory(prefix="unsetsox_bench_")
+    tmp_dir = Path(tmp_ctx.name)
+    if keep_fixtures:
+        tmp_dir = Path(tempfile.mkdtemp(prefix="unsetsox_bench_"))
+        tmp_ctx.cleanup()
+
+    try:
+        clip_path = tmp_dir / "clip_30s_48k_stereo.wav"
+        long_path = tmp_dir / f"long_{int(long_secs)}s_48k_stereo.wav"
+
+        print(f"Generating fixtures in {tmp_dir} ...", file=sys.stderr)
+        _write_segmented_wav(clip_path, sr=48_000, channels=2, total_secs=30.0)
+        _write_long_wav(long_path, sr=48_000, channels=2, total_secs=long_secs)
+
+        long_mb = long_path.stat().st_size / (1024.0 * 1024.0)
+        mid_offset = long_secs / 2.0
+        results: list[dict[str, Any]] = []
+
+        # 1. Full Load (48 kHz stereo -> float32)
+        row1: dict[str, Any] = {"task": "Full load (30s 48k stereo -> f32)"}
+        row1["unsetsox"] = _measure(lambda: unsetsox.load(str(clip_path), dtype="float32"), repeats)
+        if sf is not None:
+            row1["soundfile"] = _measure(lambda: sf.read(str(clip_path), dtype="float32"), repeats)
+        if librosa is not None:
+            row1["librosa"] = _measure(lambda: librosa.load(str(clip_path), sr=None, mono=False), repeats)
+        results.append(row1)
+
+        # 2. Whisper Prep (48 kHz stereo -> 16 kHz mono f32)
+        row2: dict[str, Any] = {"task": "Whisper prep (30s 48k stereo -> 16k mono)"}
+        row2["unsetsox"] = _measure(
+            lambda: unsetsox.load(str(clip_path), sr=16_000, mono=True, dtype="float32"), repeats
+        )
+        if librosa is not None:
+            row2["librosa"] = _measure(
+                lambda: librosa.load(str(clip_path), sr=16_000, mono=True), repeats
+            )
+        results.append(row2)
+
+        # 3. O(1) Mid-File Slice (5s from middle of long WAV)
+        row3: dict[str, Any] = {
+            "task": f"Slice 5s @ {mid_offset:.0f}s ({long_mb:.0f} MiB WAV -> 16k mono)"
+        }
+        row3["unsetsox"] = _measure(
+            lambda: unsetsox.load(
+                str(long_path), sr=16_000, mono=True, offset=mid_offset, duration=5.0, dtype="float32"
+            ),
+            repeats,
+        )
+        if sf is not None:
+            start_frame = int(round(mid_offset * 48_000))
+            n_frames = int(round(5.0 * 48_000))
+            row3["soundfile (no resample)"] = _measure(
+                lambda: sf.read(str(long_path), start=start_frame, frames=n_frames, dtype="float32"),
+                repeats,
+            )
+        if librosa is not None:
+            row3["librosa"] = _measure(
+                lambda: librosa.load(
+                    str(long_path), sr=16_000, mono=True, offset=mid_offset, duration=5.0
+                ),
+                repeats,
+            )
+        results.append(row3)
+
+        # 4. Silence Segmentation (30s multi-utterance clip)
+        row4: dict[str, Any] = {"task": "Silence split (30s, ~12 bursts -> segments + audio)"}
+        row4["unsetsox"] = _measure(
+            lambda: unsetsox.split_silence(
+                str(clip_path),
+                threshold_db=-35.0,
+                min_silence_secs=0.3,
+                min_speech_secs=0.2,
+                include_audio=True,
+            ),
+            repeats,
+        )
+        if librosa is not None:
+            def _librosa_e2e_split() -> list[Any]:
+                y, _ = librosa.load(str(clip_path), sr=None, mono=True)
+                intervals = librosa.effects.split(y, top_db=35)
+                return [y[s:e] for s, e in intervals]
+
+            row4["librosa (load+split)"] = _measure(_librosa_e2e_split, repeats)
+        results.append(row4)
+
+        # 5. Multi-threaded GIL-release scaling
+        n_jobs = threads * 2
+
+        def _serial_batch() -> None:
+            for _ in range(n_jobs):
+                unsetsox.load(str(clip_path), sr=16_000, mono=True)
+
+        def _threaded_batch() -> None:
+            with ThreadPoolExecutor(max_workers=threads) as ex:
+                futs = [
+                    ex.submit(unsetsox.load, str(clip_path), 16_000, True)
+                    for _ in range(n_jobs)
+                ]
+                for f in futs:
+                    f.result()
+
+        serial_m = _measure(_serial_batch, max(2, repeats // 2))
+        threaded_m = _measure(_threaded_batch, max(2, repeats // 2))
+        scaling = {
+            "threads": threads,
+            "jobs": n_jobs,
+            "serial_median_ms": serial_m["median_ms"],
+            "threaded_median_ms": threaded_m["median_ms"],
+            "speedup": serial_m["median_ms"] / threaded_m["median_ms"]
+            if threaded_m["median_ms"] > 0
+            else 0.0,
+        }
+
+        env_info = {
+            "python": platform.python_version(),
+            "os": f"{platform.system()} {platform.release()} ({platform.machine()})",
+            "cpu_count": os.cpu_count(),
+            "numpy": getattr(np, "__version__", "unknown"),
+            "soundfile": getattr(sf, "__version__", None) if sf is not None else None,
+            "librosa": getattr(librosa, "__version__", None) if librosa is not None else None,
+            "repeats": repeats,
+            "long_wav_secs": long_secs,
+            "long_wav_mib": round(long_mb, 1),
+        }
+
+        return {"env": env_info, "benchmarks": results, "gil_scaling": scaling}
+    finally:
+        if not keep_fixtures:
+            tmp_ctx.cleanup()
+
+
+def _print_markdown(report: dict[str, Any]) -> None:
+    env = report["env"]
+    print(f"### Environment")
+    print(
+        f"- Python {env['python']} | {env['os']} | {env['cpu_count']} logical CPUs | "
+        f"numpy {env['numpy']} | soundfile {env['soundfile'] or 'not installed'} | "
+        f"librosa {env['librosa'] or 'not installed'} | repeats={env['repeats']}"
+    )
+    print()
+    print("| Task | unsetsox (ms / MiB) | soundfile (ms / MiB) | librosa (ms / MiB) | vs librosa |")
+    print("| --- | ---: | ---: | ---: | ---: |")
+
+    for row in report["benchmarks"]:
+        u = row["unsetsox"]
+        u_str = f"{u['median_ms']:.1f} ms / {u['peak_py_mib']:.1f} MiB"
+
+        sf_entry = row.get("soundfile") or row.get("soundfile (no resample)")
+        sf_str = (
+            f"{sf_entry['median_ms']:.1f} ms / {sf_entry['peak_py_mib']:.1f} MiB"
+            if sf_entry
+            else "—"
+        )
+
+        lib_entry = row.get("librosa") or row.get("librosa (load+split)")
+        lib_str = (
+            f"{lib_entry['median_ms']:.1f} ms / {lib_entry['peak_py_mib']:.1f} MiB"
+            if lib_entry
+            else "—"
+        )
+        speedup = _fmt_ratio(u["median_ms"], lib_entry["median_ms"] if lib_entry else None)
+        print(f"| {row['task']} | {u_str} | {sf_str} | {lib_str} | {speedup} |")
+
+    g = report["gil_scaling"]
+    print()
+    print(
+        f"**GIL-release scaling** ({g['jobs']} x Whisper-prep jobs, {g['threads']} threads): "
+        f"1 thread = `{g['serial_median_ms']:.1f} ms` vs {g['threads']} threads = "
+        f"`{g['threaded_median_ms']:.1f} ms` (**{g['speedup']:.2f}x**)"
+    )
+
+    if sf is None or librosa is None:
+        missing = [name for name, mod in [("soundfile", sf), ("librosa", librosa)] if mod is None]
+        print()
+        print(f"> Tip: install optional baselines with `pip install {' '.join(missing)}` to populate all columns.")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Benchmark unsetsox vs soundfile and librosa.")
+    parser.add_argument("--repeats", type=int, default=5, help="Timed iterations per task (default: 5)")
+    parser.add_argument("--long-secs", type=float, default=300.0, help="Duration of long WAV fixture in seconds (default: 300)")
+    parser.add_argument("--threads", type=int, default=4, help="Worker threads for GIL scaling test (default: 4)")
+    parser.add_argument("--json", type=Path, default=None, help="Optional path to save structured JSON results")
+    parser.add_argument("--keep-fixtures", action="store_true", help="Keep generated WAV fixtures on disk")
+    args = parser.parse_args()
+
+    # Touch struct to ensure standard library availability is obvious for static checkers
+    _ = struct.calcsize("<h")
+
+    report = run_benchmarks(
+        repeats=max(1, args.repeats),
+        long_secs=max(30.0, args.long_secs),
+        threads=max(2, args.threads),
+        keep_fixtures=args.keep_fixtures,
+    )
+    _print_markdown(report)
+
+    if args.json is not None:
+        args.json.write_text(json.dumps(report, indent=2), encoding="utf-8")
+        print(f"\nSaved JSON report to {args.json}", file=sys.stderr)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
