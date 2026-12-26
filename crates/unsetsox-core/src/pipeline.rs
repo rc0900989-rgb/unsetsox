@@ -78,6 +78,28 @@ impl AudioBuffer {
     pub fn into_samples(self) -> Vec<f64> {
         self.samples
     }
+
+    /// Returns a new `AudioBuffer` containing frames `[start_frame .. start_frame + count]`,
+    /// clamped safely to the available frame range.
+    pub fn slice_frames(&self, start_frame: usize, max_frames: Option<usize>) -> Result<Self> {
+        let total_frames = self.frames();
+        let ch = usize::try_from(self.format.channels)
+            .map_err(|_| CoreError::LimitExceeded("channel count overflow".to_string()))?;
+        let clamped_start = start_frame.min(total_frames);
+        let available = total_frames.saturating_sub(clamped_start);
+        let take_frames = max_frames.map_or(available, |m| m.min(available));
+        let start_sample = clamped_start.saturating_mul(ch);
+        let end_sample = clamped_start
+            .saturating_add(take_frames)
+            .saturating_mul(ch)
+            .min(self.samples.len());
+        let mut out = Vec::new();
+        let len = end_sample.saturating_sub(start_sample);
+        out.try_reserve_exact(len)
+            .map_err(|err| CoreError::LimitExceeded(format!("slice allocation failed: {err}")))?;
+        out.extend_from_slice(&self.samples[start_sample..end_sample]);
+        Self::from_interleaved(self.format, out)
+    }
 }
 
 /// Converts a single normalized `f64` sample in `[-1.0, 1.0]` to signed `i32`

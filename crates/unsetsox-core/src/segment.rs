@@ -1,0 +1,476 @@
+//! Exact time/frame slicing and automatic silence-based segmentation (`split_silence`)
+//! for AI datasets, speech preprocessing, and sample-pack chopping.
+
+use std::path::Path;
+
+use crate::codec::{decode_bytes, decode_file, resolve_input_format};
+use crate::error::{CoreError, Result};
+use crate::format::{AudioMetadata, FileFormat, FileFormatOptions, MAX_BUFFER_SAMPLES};
+use crate::pipeline::AudioBuffer;
+use crate::stream::{WavStreamReader, STREAM_CHUNK_FRAMES};
+
+/// Configuration for RMS-windowed silence segmentation.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SplitSilenceConfig {
+    /// Silence threshold in dBFS (e.g. `-40.0`). Windows with RMS >= `threshold_db` are active.
+    pub threshold_db: f64,
+    /// Minimum contiguous silence duration (seconds) required to split two segments.
+    pub min_silence_secs: f64,
+    /// Minimum active segment duration (seconds); shorter bursts/clicks are discarded.
+    pub min_speech_secs: f64,
+    /// Natural padding (seconds) preserved on both sides of each segment without overlapping neighbors.
+    pub keep_silence_secs: f64,
+    /// Analysis window size in milliseconds (default `20.0`).
+    pub frame_ms: f64,
+    /// Analysis hop size in milliseconds (default `10.0`).
+    pub hop_ms: f64,
+}
+
+impl Default for SplitSilenceConfig {
+    fn default() -> Self {
+        Self {
+            threshold_db: -40.0,
+            min_silence_secs: 0.3,
+            min_speech_secs: 0.25,
+            keep_silence_secs: 0.05,
+            frame_ms: 20.0,
+            hop_ms: 10.0,
+        }
+    }
+}
+
+/// Metadata describing a single non-silent segment detected by [`split_silence`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct SilenceSegment {
+    /// Zero-based segment index.
+    pub index: usize,
+    /// Inclusive start frame in the source buffer.
+    pub start_frame: usize,
+    /// Exclusive end frame in the source buffer.
+    pub end_frame: usize,
+    /// Start timestamp in seconds.
+    pub start_secs: f64,
+    /// End timestamp in seconds.
+    pub end_secs: f64,
+    /// Segment duration in seconds.
+    pub duration_secs: f64,
+    /// Maximum absolute sample peak in dBFS (`f64::NEG_INFINITY` for digital silence).
+    pub peak_db: f64,
+    /// Overall RMS energy in dBFS (`f64::NEG_INFINITY` for digital silence).
+    pub rms_db: f64,
+}
+
+fn validate_slice_params(offset_secs: f64, duration_secs: Option<f64>) -> Result<()> {
+    if !offset_secs.is_finite() || offset_secs < 0.0 {
+        return Err(CoreError::InvalidInput(format!(
+            "offset_secs must be finite and >= 0, got {offset_secs}"
+        )));
+    }
+    if let Some(dur) = duration_secs {
+        if !dur.is_finite() || dur < 0.0 {
+            return Err(CoreError::InvalidInput(format!(
+                "duration_secs must be finite and >= 0, got {dur}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Decodes a time-bounded slice `[offset_secs, offset_secs + duration_secs)` from an audio file.
+///
+/// For WAV and RF64 files, seeks directly to `offset_secs` in O(1) and decodes only the
+/// requested frames without reading the entire file into memory.
+pub fn decode_file_slice(
+    path: &Path,
+    opts: &FileFormatOptions,
+    offset_secs: f64,
+    duration_secs: Option<f64>,
+) -> Result<(AudioMetadata, AudioBuffer)> {
+    validate_slice_params(offset_secs, duration_secs)?;
+
+    let fmt = resolve_input_format(path, opts)?;
+    if fmt == FileFormat::Wav {
+        let mut reader = WavStreamReader::open(path)?;
+        let meta = reader.metadata().clone();
+        let audio_fmt = reader.format();
+        let sr = f64::from(audio_fmt.sample_rate);
+        let ch = usize::try_from(audio_fmt.channels)
+            .map_err(|_| CoreError::LimitExceeded("channel count overflow".to_string()))?;
+
+        let start_frame_u64 = (offset_secs * sr).round() as u64;
+        let _ = reader.skip_frames(start_frame_u64)?;
+
+        let max_frames: Option<usize> = match duration_secs {
+            Some(dur) => {
+                let raw = (dur * sr).round();
+                if raw > (usize::MAX as f64) {
+                    return Err(CoreError::LimitExceeded(
+                        "requested slice duration exceeds addressable frame limit".to_string(),
+                    ));
+                }
+                Some(raw as usize)
+            }
+            None => None,
+        };
+
+        let mut samples = Vec::new();
+        if let Some(target_frames) = max_frames {
+            let target_samples = target_frames.checked_mul(ch).ok_or_else(|| {
+                CoreError::LimitExceeded("slice sample count overflow".to_string())
+            })?;
+            if target_samples > MAX_BUFFER_SAMPLES {
+                return Err(CoreError::LimitExceeded(format!(
+                    "requested slice {target_samples} samples exceeds limit {MAX_BUFFER_SAMPLES}"
+                )));
+            }
+            samples
+                .try_reserve_exact(target_samples)
+                .map_err(|e| CoreError::LimitExceeded(format!("slice alloc failed: {e}")))?;
+        }
+
+        let mut chunk = Vec::new();
+        chunk
+            .try_reserve_exact(STREAM_CHUNK_FRAMES * ch)
+            .map_err(|e| CoreError::LimitExceeded(format!("slice chunk alloc failed: {e}")))?;
+        chunk.resize(STREAM_CHUNK_FRAMES * ch, 0.0);
+
+        let mut frames_read: usize = 0;
+        loop {
+            if let Some(limit) = max_frames {
+                if frames_read >= limit {
+                    break;
+                }
+                let rem = limit - frames_read;
+                let req = rem.min(STREAM_CHUNK_FRAMES);
+                let got = reader.read_chunk_into(&mut chunk[..req * ch])?;
+                if got == 0 {
+                    break;
+                }
+                samples.extend_from_slice(&chunk[..got * ch]);
+                frames_read = frames_read.saturating_add(got);
+            } else {
+                let got = reader.read_chunk_into(&mut chunk)?;
+                if got == 0 {
+                    break;
+                }
+                let new_len = samples.len().saturating_add(got * ch);
+                if new_len > MAX_BUFFER_SAMPLES {
+                    return Err(CoreError::LimitExceeded(format!(
+                        "slice exceeded maximum buffer limit of {MAX_BUFFER_SAMPLES} samples"
+                    )));
+                }
+                samples.extend_from_slice(&chunk[..got * ch]);
+                frames_read = frames_read.saturating_add(got);
+            }
+        }
+
+        let buf = AudioBuffer::from_interleaved(audio_fmt, samples)?;
+        return Ok((meta, buf));
+    }
+
+    // Fallback for compressed/other formats: decode and exact-frame slice.
+    let (meta, buf) = decode_file(path, opts)?;
+    let sr = f64::from(buf.format().sample_rate);
+    let start_frame = (offset_secs * sr).round() as usize;
+    let max_frames = duration_secs.map(|d| (d * sr).round() as usize);
+    let sliced = buf.slice_frames(start_frame, max_frames)?;
+    Ok((meta, sliced))
+}
+
+/// Decodes a time-bounded slice `[offset_secs, offset_secs + duration_secs)` from in-memory bytes.
+pub fn decode_bytes_slice(
+    data: &[u8],
+    opts: &FileFormatOptions,
+    offset_secs: f64,
+    duration_secs: Option<f64>,
+) -> Result<(AudioMetadata, AudioBuffer)> {
+    validate_slice_params(offset_secs, duration_secs)?;
+    let (meta, buf) = decode_bytes(data, opts)?;
+    if offset_secs == 0.0 && duration_secs.is_none() {
+        return Ok((meta, buf));
+    }
+    let sr = f64::from(buf.format().sample_rate);
+    let start_frame = (offset_secs * sr).round() as usize;
+    let max_frames = duration_secs.map(|d| (d * sr).round() as usize);
+    let sliced = buf.slice_frames(start_frame, max_frames)?;
+    Ok((meta, sliced))
+}
+
+fn linear_to_db(val: f64) -> f64 {
+    if val <= 0.0 || !val.is_finite() {
+        f64::NEG_INFINITY
+    } else {
+        20.0 * val.log10()
+    }
+}
+
+fn measure_segment_stats(samples: &[f64]) -> (f64, f64) {
+    if samples.is_empty() {
+        return (f64::NEG_INFINITY, f64::NEG_INFINITY);
+    }
+    let mut peak = 0.0_f64;
+    let mut sum_sq = 0.0_f64;
+    for &s in samples {
+        let a = s.abs();
+        if a > peak {
+            peak = a;
+        }
+        sum_sq += s * s;
+    }
+    let rms = (sum_sq / (samples.len() as f64)).sqrt();
+    (linear_to_db(peak), linear_to_db(rms))
+}
+
+/// Splits an `AudioBuffer` into non-silent segments using windowed RMS energy detection.
+///
+/// Adjacent silent gaps shorter than `cfg.min_silence_secs` are bridged; active islands
+/// shorter than `cfg.min_speech_secs` are discarded; each surviving segment is padded by
+/// up to `cfg.keep_silence_secs` on both sides without overlapping neighboring segments.
+pub fn split_silence(
+    buffer: &AudioBuffer,
+    cfg: &SplitSilenceConfig,
+) -> Result<Vec<SilenceSegment>> {
+    if !cfg.threshold_db.is_finite() {
+        return Err(CoreError::InvalidInput(
+            "threshold_db must be finite".to_string(),
+        ));
+    }
+    if !cfg.min_silence_secs.is_finite() || cfg.min_silence_secs < 0.0 {
+        return Err(CoreError::InvalidInput(
+            "min_silence_secs must be finite and >= 0".to_string(),
+        ));
+    }
+    if !cfg.min_speech_secs.is_finite() || cfg.min_speech_secs < 0.0 {
+        return Err(CoreError::InvalidInput(
+            "min_speech_secs must be finite and >= 0".to_string(),
+        ));
+    }
+    if !cfg.keep_silence_secs.is_finite() || cfg.keep_silence_secs < 0.0 {
+        return Err(CoreError::InvalidInput(
+            "keep_silence_secs must be finite and >= 0".to_string(),
+        ));
+    }
+    if !cfg.frame_ms.is_finite() || cfg.frame_ms <= 0.0 {
+        return Err(CoreError::InvalidInput(
+            "frame_ms must be finite and > 0".to_string(),
+        ));
+    }
+    if !cfg.hop_ms.is_finite() || cfg.hop_ms <= 0.0 {
+        return Err(CoreError::InvalidInput(
+            "hop_ms must be finite and > 0".to_string(),
+        ));
+    }
+
+    let total_frames = buffer.frames();
+    let fmt = buffer.format();
+    let sr = f64::from(fmt.sample_rate);
+    let ch = fmt.channels as usize;
+    if total_frames == 0 || ch == 0 || fmt.sample_rate == 0 {
+        return Ok(Vec::new());
+    }
+
+    let win_frames = ((cfg.frame_ms * sr / 1000.0).round() as usize).max(1);
+    let hop_frames = ((cfg.hop_ms * sr / 1000.0).round() as usize).max(1);
+    let thresh_sq = 10.0_f64.powf(cfg.threshold_db / 10.0);
+
+    // 1. Classify each analysis window as active (above threshold) or silent.
+    let samples = buffer.samples();
+    let mut win_starts: Vec<usize> = Vec::new();
+    let mut win_active: Vec<bool> = Vec::new();
+    let mut pos = 0usize;
+    while pos < total_frames {
+        let end = (pos + win_frames).min(total_frames);
+        let slice = &samples[pos * ch..end * ch];
+        let mut sum_sq = 0.0_f64;
+        for &s in slice {
+            sum_sq += s * s;
+        }
+        let mean_sq = if slice.is_empty() {
+            0.0
+        } else {
+            sum_sq / (slice.len() as f64)
+        };
+        win_starts.push(pos);
+        win_active.push(mean_sq >= thresh_sq);
+        pos = pos.saturating_add(hop_frames);
+    }
+
+    // 2. Collect raw active frame intervals [start, end).
+    let mut raw_intervals: Vec<(usize, usize)> = Vec::new();
+    let mut in_seg = false;
+    let mut seg_start = 0usize;
+    for (idx, &active) in win_active.iter().enumerate() {
+        if active && !in_seg {
+            seg_start = win_starts[idx];
+            in_seg = true;
+        } else if !active && in_seg {
+            let seg_end = win_starts[idx].min(total_frames);
+            raw_intervals.push((seg_start, seg_end));
+            in_seg = false;
+        }
+    }
+    if in_seg {
+        raw_intervals.push((seg_start, total_frames));
+    }
+
+    if raw_intervals.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    // 3. Bridge silent gaps shorter than `min_silence_secs`.
+    let min_silence_frames = (cfg.min_silence_secs * sr).round() as usize;
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(raw_intervals.len());
+    for (s, e) in raw_intervals {
+        if let Some(last) = merged.last_mut() {
+            if s.saturating_sub(last.1) < min_silence_frames {
+                last.1 = last.1.max(e);
+                continue;
+            }
+        }
+        merged.push((s, e));
+    }
+
+    // 4. Filter out short bursts below `min_speech_secs`.
+    let min_speech_frames = (cfg.min_speech_secs * sr).round() as usize;
+    merged.retain(|&(s, e)| e.saturating_sub(s) >= min_speech_frames);
+
+    if merged.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    // 5. Apply `keep_silence_secs` padding without overlapping adjacent segments.
+    let pad_frames = (cfg.keep_silence_secs * sr).round() as usize;
+    let mut padded: Vec<(usize, usize)> = Vec::with_capacity(merged.len());
+    for i in 0..merged.len() {
+        let (s, e) = merged[i];
+        let prev_limit = if i == 0 {
+            0
+        } else {
+            let prev_end = merged[i - 1].1;
+            prev_end + (s.saturating_sub(prev_end)) / 2
+        };
+        let next_limit = if i + 1 == merged.len() {
+            total_frames
+        } else {
+            let next_start = merged[i + 1].0;
+            e + (next_start.saturating_sub(e)) / 2
+        };
+        let ps = s.saturating_sub(pad_frames).max(prev_limit);
+        let pe = e.saturating_add(pad_frames).min(next_limit);
+        padded.push((ps, pe));
+    }
+
+    // 6. Build structured SilenceSegment reports.
+    let mut out = Vec::with_capacity(padded.len());
+    for (index, (start_frame, end_frame)) in padded.into_iter().enumerate() {
+        let seg_slice = &samples[start_frame * ch..end_frame * ch];
+        let (peak_db, rms_db) = measure_segment_stats(seg_slice);
+        let start_secs = (start_frame as f64) / sr;
+        let end_secs = (end_frame as f64) / sr;
+        out.push(SilenceSegment {
+            index,
+            start_frame,
+            end_frame,
+            start_secs,
+            end_secs,
+            duration_secs: end_secs - start_secs,
+            peak_db,
+            rms_db,
+        });
+    }
+
+    Ok(out)
+}
+
+/// Extracts audio buffers corresponding to a list of [`SilenceSegment`] intervals.
+pub fn extract_segments(
+    buffer: &AudioBuffer,
+    segments: &[SilenceSegment],
+) -> Result<Vec<AudioBuffer>> {
+    let mut out = Vec::with_capacity(segments.len());
+    for seg in segments {
+        let len = seg.end_frame.saturating_sub(seg.start_frame);
+        out.push(buffer.slice_frames(seg.start_frame, Some(len))?);
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::f64::consts::PI;
+
+    use super::*;
+    use crate::codec::encode_file;
+    use crate::format::AudioFormat;
+
+    fn make_segmented_buffer(sr: u32, ch: u32) -> Result<AudioBuffer> {
+        // 0.5s silence | 0.6s tone | 0.5s silence | 0.8s tone | 0.5s silence = 2.9s
+        let total_frames = (f64::from(sr) * 2.9).round() as usize;
+        let mut samples = vec![0.0_f64; total_frames * (ch as usize)];
+        let ranges = [
+            ((0.5 * f64::from(sr)) as usize, (1.1 * f64::from(sr)) as usize),
+            ((1.6 * f64::from(sr)) as usize, (2.4 * f64::from(sr)) as usize),
+        ];
+        for (start, end) in ranges {
+            for f in start..end {
+                let v = 0.5 * (2.0 * PI * 440.0 * (f as f64) / f64::from(sr)).sin();
+                for c in 0..(ch as usize) {
+                    samples[f * (ch as usize) + c] = v;
+                }
+            }
+        }
+        let fmt = AudioFormat::try_new(sr, ch)?;
+        AudioBuffer::from_interleaved(fmt, samples)
+    }
+
+    #[test]
+    fn split_silence_finds_two_clean_segments() -> Result<()> {
+        let buf = make_segmented_buffer(16_000, 1)?;
+        let cfg = SplitSilenceConfig {
+            threshold_db: -35.0,
+            min_silence_secs: 0.3,
+            min_speech_secs: 0.2,
+            keep_silence_secs: 0.05,
+            frame_ms: 20.0,
+            hop_ms: 10.0,
+        };
+        let segs = split_silence(&buf, &cfg)?;
+        assert_eq!(segs.len(), 2);
+        assert!((segs[0].start_secs - 0.45).abs() < 0.05);
+        assert!((segs[0].end_secs - 1.15).abs() < 0.05);
+        assert!((segs[1].start_secs - 1.55).abs() < 0.05);
+        assert!((segs[1].end_secs - 2.45).abs() < 0.05);
+        assert!(segs[0].peak_db > -8.0 && segs[0].peak_db < -5.0);
+
+        let extracted = extract_segments(&buf, &segs)?;
+        assert_eq!(extracted.len(), 2);
+        assert_eq!(extracted[0].frames(), segs[0].end_frame - segs[0].start_frame);
+        Ok(())
+    }
+
+    #[test]
+    fn decode_file_slice_wav_exact_seek_matches_in_memory_slice() -> Result<()> {
+        let buf = make_segmented_buffer(48_000, 2)?;
+        let tmp_wav = std::env::temp_dir().join(format!(
+            "unsetsox_slice_test_{}.wav",
+            std::process::id()
+        ));
+        let opts = FileFormatOptions {
+            file_format: Some(FileFormat::Wav),
+            bits_per_sample: Some(16),
+            ..Default::default()
+        };
+        encode_file(&tmp_wav, &buf, &opts)?;
+
+        let (_, full) = decode_file(&tmp_wav, &FileFormatOptions::default())?;
+        let (_, sliced) = decode_file_slice(&tmp_wav, &FileFormatOptions::default(), 0.5, Some(0.6))?;
+        let expected = full.slice_frames(24_000, Some(28_800))?;
+
+        assert_eq!(sliced.format(), expected.format());
+        assert_eq!(sliced.frames(), expected.frames());
+        assert_eq!(sliced.samples(), expected.samples());
+
+        let _ = std::fs::remove_file(&tmp_wav);
+        Ok(())
+    }
+}

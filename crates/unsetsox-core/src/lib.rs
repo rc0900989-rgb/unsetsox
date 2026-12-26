@@ -26,6 +26,7 @@ pub mod mp3_ogg;
 pub mod pipeline;
 pub mod pro_effects;
 pub mod raw;
+pub mod segment;
 pub mod spectrogram;
 pub mod stream;
 pub mod time_effects;
@@ -44,6 +45,10 @@ pub use format::{AudioFormat, AudioMetadata, Encoding, Endianness, FileFormat, F
 pub use loudnorm::{measure_loudness, LoudnessReport, LoudnormEffect};
 pub use pipeline::AudioBuffer;
 pub use pro_effects::{CompandEffect, DcshiftEffect, DitherEffect};
+pub use segment::{
+    decode_bytes_slice, decode_file_slice, extract_segments, split_silence, SilenceSegment,
+    SplitSilenceConfig,
+};
 pub use spectrogram::{encode_png_rgb, fft_radix2, SpectrogramEffect};
 pub use stream::{
     try_stream_wav_to_wav, StreamChain, WavStreamReader, WavStreamWriter, STREAM_CHUNK_FRAMES,

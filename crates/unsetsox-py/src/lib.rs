@@ -1,22 +1,27 @@
 //! Python bindings for `unsetsox-core` via PyO3 (`abi3-py39`) + maturin.
 //!
 //! Exposes zero-system-dependency entry points:
-//! - `info(path)` -> structured audio metadata `dict`
-//! - `info_bytes(data)` -> zero-temp-file in-memory audio metadata `dict`
-//! - `convert(input_path, output_path, ...)` -> decode, apply effects, encode atomically
-//! - `process_bytes(data, effects=None, out_format="wav")` -> zero-temp-file in-memory audio processing
-//! - `loudnorm(input_path, output_path=None, target_lufs=-14.0, max_tp_dbtp=-1.0)` -> ITU-R BS.1770-4 / EBU R128 measure & normalize
+//! - `info(path)` / `info_bytes(data)` -> structured audio metadata `dict`
+//! - `convert(input_path, output_path, ...)` / `process_bytes(data, ...)` -> file & bytes DSP
+//! - `loudnorm(input_path, output_path=None, ...)` -> ITU-R BS.1770-4 / EBU R128 measure & normalize
+//! - `load(path, sr=None, mono=False, offset=0.0, duration=None, ...)` -> zero-temp-file NumPy `ndarray`
+//! - `load_bytes(data, ...)` -> in-memory bytes to NumPy `ndarray`
+//! - `save(path, samples, sample_rate, ...)` -> NumPy/PyTorch array to atomic audio file
+//! - `process_array(samples, sample_rate, effects=None, ...)` -> in-memory array DSP pipeline
+//! - `split_silence(path, ...)` / `split_silence_array(samples, sample_rate, ...)` -> RMS silence segmentation
 
-use std::path::Path;
+use std::fs;
+use std::path::{Path, PathBuf};
 
-use pyo3::exceptions::{PyRuntimeError, PyValueError};
+use pyo3::exceptions::{PyImportError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyBytes, PyDict};
+use pyo3::types::{PyAny, PyBytes, PyDict, PyList, PyTuple};
 
 use unsetsox_core::{
-    build_effect, decode_bytes, decode_file, encode_bytes, encode_file, inspect_bytes,
-    inspect_file, measure_loudness, AudioBuffer, AudioMetadata, CoreError, EffectChain, FileFormat,
-    FileFormatOptions,
+    build_effect, decode_bytes, decode_bytes_slice, decode_file, decode_file_slice, encode_bytes,
+    encode_file, extract_segments, inspect_bytes, inspect_file, measure_loudness, split_silence,
+    AudioBuffer, AudioFormat, AudioMetadata, CoreError, EffectChain, FileFormat,
+    FileFormatOptions, SilenceSegment, SplitSilenceConfig,
 };
 
 const KNOWN_EFFECTS: &[&str] = &[
@@ -60,11 +65,44 @@ enum EffectsArg {
     Nested(Vec<Vec<String>>),
 }
 
+#[derive(Clone, Copy)]
+enum ArrayDtype {
+    Float32,
+    Float64,
+}
+
+impl ArrayDtype {
+    fn parse(s: &str) -> PyResult<Self> {
+        match s {
+            "float32" | "f32" | "<f4" => Ok(Self::Float32),
+            "float64" | "f64" | "<f8" => Ok(Self::Float64),
+            other => Err(PyValueError::new_err(format!(
+                "unsupported dtype '{other}'; expected 'float32' or 'float64'"
+            ))),
+        }
+    }
+
+    fn numpy_str(self) -> &'static str {
+        match self {
+            Self::Float32 => "<f4",
+            Self::Float64 => "<f8",
+        }
+    }
+}
+
 fn core_err_to_py(err: CoreError) -> PyErr {
     match err {
         CoreError::InvalidInput(msg) | CoreError::Unsupported(msg) => PyValueError::new_err(msg),
         other => PyRuntimeError::new_err(other.to_string()),
     }
+}
+
+fn import_numpy<'py>(py: Python<'py>) -> PyResult<Bound<'py, PyModule>> {
+    py.import("numpy").map_err(|_| {
+        PyImportError::new_err(
+            "numpy is required for array APIs (load, save, process_array, split_silence with include_audio=True); install it with `pip install numpy`",
+        )
+    })
 }
 
 fn metadata_to_dict<'py>(
@@ -186,6 +224,193 @@ fn apply_post_format_overrides(
     }
 }
 
+/// Packs an `AudioBuffer` into raw little-endian bytes (`float32` or `float64`) in either
+/// interleaved `(frames, channels)` or planar `(channels, frames)` layout.
+fn pack_buffer_bytes(buffer: &AudioBuffer, dtype: ArrayDtype, channels_first: bool) -> Vec<u8> {
+    let frames = buffer.frames();
+    let ch = buffer.format().channels as usize;
+    let samples = buffer.samples();
+    let elem_bytes = match dtype {
+        ArrayDtype::Float32 => 4usize,
+        ArrayDtype::Float64 => 8usize,
+    };
+    let mut out = Vec::with_capacity(samples.len().saturating_mul(elem_bytes));
+
+    if !channels_first || ch <= 1 {
+        match dtype {
+            ArrayDtype::Float32 => {
+                for &s in samples {
+                    out.extend_from_slice(&(s as f32).to_le_bytes());
+                }
+            }
+            ArrayDtype::Float64 => {
+                for &s in samples {
+                    out.extend_from_slice(&s.to_le_bytes());
+                }
+            }
+        }
+    } else {
+        match dtype {
+            ArrayDtype::Float32 => {
+                for c in 0..ch {
+                    for f in 0..frames {
+                        let s = samples[f * ch + c] as f32;
+                        out.extend_from_slice(&s.to_le_bytes());
+                    }
+                }
+            }
+            ArrayDtype::Float64 => {
+                for c in 0..ch {
+                    for f in 0..frames {
+                        let s = samples[f * ch + c];
+                        out.extend_from_slice(&s.to_le_bytes());
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Converts packed little-endian bytes into a writable C-contiguous NumPy `ndarray`
+/// without any C-API dependency (100% `abi3-py39` and NumPy 1.x/2.x compatible).
+fn bytes_to_numpy<'py>(
+    py: Python<'py>,
+    raw: &[u8],
+    frames: usize,
+    channels: u32,
+    dtype: ArrayDtype,
+    channels_first: bool,
+) -> PyResult<Bound<'py, PyAny>> {
+    let np = import_numpy(py)?;
+    let py_bytes = PyBytes::new(py, raw);
+    let kwargs = PyDict::new(py);
+    kwargs.set_item("dtype", dtype.numpy_str())?;
+    let flat = np.call_method("frombuffer", (py_bytes,), Some(&kwargs))?;
+
+    let reshaped = if channels == 1 && !channels_first {
+        let shape = PyTuple::new(py, [frames])?;
+        flat.call_method1("reshape", (shape,))?
+    } else if channels_first {
+        let shape = PyTuple::new(py, [channels as usize, frames])?;
+        flat.call_method1("reshape", (shape,))?
+    } else {
+        let shape = PyTuple::new(py, [frames, channels as usize])?;
+        flat.call_method1("reshape", (shape,))?
+    };
+
+    reshaped.call_method0("copy")
+}
+
+/// Extracts a NumPy `ndarray`, PyTorch `Tensor`, or Python sequence into an `AudioBuffer`.
+fn py_array_to_buffer(
+    py: Python<'_>,
+    samples: &Bound<'_, PyAny>,
+    sample_rate: u32,
+    channels_first: bool,
+) -> PyResult<AudioBuffer> {
+    let np = import_numpy(py)?;
+
+    // Seamless PyTorch Tensor support: auto-call `.detach().cpu().numpy()` if available.
+    let array_like = if samples.hasattr("detach")?
+        && samples.hasattr("cpu")?
+        && samples.hasattr("numpy")?
+    {
+        samples
+            .call_method0("detach")?
+            .call_method0("cpu")?
+            .call_method0("numpy")?
+    } else {
+        samples.clone()
+    };
+
+    let kwargs = PyDict::new(py);
+    kwargs.set_item("dtype", "<f8")?;
+    let contiguous = np.call_method("ascontiguousarray", (array_like,), Some(&kwargs))?;
+    let shape: Vec<usize> = contiguous.getattr("shape")?.extract()?;
+    let bytes_obj = contiguous.call_method0("tobytes")?;
+    let raw: &[u8] = bytes_obj.extract()?;
+
+    let (frames, channels, interleaved) = match shape.as_slice() {
+        [n] => {
+            let mut out = Vec::with_capacity(*n);
+            for chunk in raw.chunks_exact(8) {
+                out.push(f64::from_le_bytes([
+                    chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+                ]));
+            }
+            (*n, 1u32, out)
+        }
+        [d0, d1] => {
+            let (frames, ch) = if channels_first { (*d1, *d0) } else { (*d0, *d1) };
+            let ch_u32 = u32::try_from(ch)
+                .map_err(|_| PyValueError::new_err("channel count exceeds u32"))?;
+            if channels_first && ch > 1 {
+                let mut planar = Vec::with_capacity(frames.saturating_mul(ch));
+                for chunk in raw.chunks_exact(8) {
+                    planar.push(f64::from_le_bytes([
+                        chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6],
+                        chunk[7],
+                    ]));
+                }
+                let mut out = vec![0.0_f64; frames.saturating_mul(ch)];
+                for c in 0..ch {
+                    for f in 0..frames {
+                        out[f * ch + c] = planar[c * frames + f];
+                    }
+                }
+                (frames, ch_u32, out)
+            } else {
+                let mut out = Vec::with_capacity(frames.saturating_mul(ch));
+                for chunk in raw.chunks_exact(8) {
+                    out.push(f64::from_le_bytes([
+                        chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6],
+                        chunk[7],
+                    ]));
+                }
+                (frames, ch_u32, out)
+            }
+        }
+        other => {
+            return Err(PyValueError::new_err(format!(
+                "expected 1D (frames,) or 2D audio array, got shape {other:?}"
+            )));
+        }
+    };
+
+    let _ = frames;
+    let fmt = AudioFormat::try_new(sample_rate, channels).map_err(core_err_to_py)?;
+    AudioBuffer::from_interleaved(fmt, interleaved).map_err(core_err_to_py)
+}
+
+fn segment_to_dict<'py>(
+    py: Python<'py>,
+    seg: &SilenceSegment,
+    sample_rate: u32,
+    channels: u32,
+    audio_arr: Option<Bound<'py, PyAny>>,
+    saved_path: Option<&Path>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let dict = PyDict::new(py);
+    dict.set_item("index", seg.index)?;
+    dict.set_item("start_frame", seg.start_frame)?;
+    dict.set_item("end_frame", seg.end_frame)?;
+    dict.set_item("start_secs", seg.start_secs)?;
+    dict.set_item("end_secs", seg.end_secs)?;
+    dict.set_item("duration_secs", seg.duration_secs)?;
+    dict.set_item("peak_db", seg.peak_db)?;
+    dict.set_item("rms_db", seg.rms_db)?;
+    dict.set_item("sample_rate", sample_rate)?;
+    dict.set_item("channels", channels)?;
+    if let Some(arr) = audio_arr {
+        dict.set_item("audio", arr)?;
+    }
+    if let Some(p) = saved_path {
+        dict.set_item("path", p.to_string_lossy().as_ref())?;
+    }
+    Ok(dict)
+}
+
 /// Inspects an audio file and returns a metadata dictionary matching `unsetsoxi --json`.
 #[pyfunction]
 fn info<'py>(py: Python<'py>, path: &str) -> PyResult<Bound<'py, PyDict>> {
@@ -260,33 +485,31 @@ fn convert<'py>(
     format: Option<String>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let (fmt, frames) = py
-        .allow_threads(
-            || -> std::result::Result<(unsetsox_core::AudioFormat, usize), CoreError> {
-                let (in_meta, buffer) =
-                    decode_file(Path::new(input_path), &FileFormatOptions::default())?;
-                let mut chain = parse_effects_arg(effects)?;
-                let processed = chain.process_all(buffer)?;
-                let processed = apply_post_format_overrides(processed, sample_rate, channels)?;
+        .allow_threads(|| -> std::result::Result<(AudioFormat, usize), CoreError> {
+            let (in_meta, buffer) =
+                decode_file(Path::new(input_path), &FileFormatOptions::default())?;
+            let mut chain = parse_effects_arg(effects)?;
+            let processed = chain.process_all(buffer)?;
+            let processed = apply_post_format_overrides(processed, sample_rate, channels)?;
 
-                if output_path != "-n" {
-                    let mut out_opts = FileFormatOptions::default();
-                    if let Some(fmt_name) = format {
-                        out_opts.file_format = Some(FileFormat::from_sox_name(&fmt_name)?);
-                    }
-                    out_opts.bits_per_sample =
-                        Some(bits_per_sample.unwrap_or(match in_meta.bits_per_sample {
-                            16 | 24 | 32 => in_meta.bits_per_sample,
-                            _ => 16,
-                        }));
-                    out_opts.metadata_annotations = in_meta.annotations;
-                    out_opts.aiff_extra_chunks = in_meta.aiff_extra_chunks;
-
-                    encode_file(Path::new(output_path), &processed, &out_opts)?;
+            if output_path != "-n" {
+                let mut out_opts = FileFormatOptions::default();
+                if let Some(fmt_name) = format {
+                    out_opts.file_format = Some(FileFormat::from_sox_name(&fmt_name)?);
                 }
+                out_opts.bits_per_sample =
+                    Some(bits_per_sample.unwrap_or(match in_meta.bits_per_sample {
+                        16 | 24 | 32 => in_meta.bits_per_sample,
+                        _ => 16,
+                    }));
+                out_opts.metadata_annotations = in_meta.annotations;
+                out_opts.aiff_extra_chunks = in_meta.aiff_extra_chunks;
 
-                Ok((processed.format(), processed.frames()))
-            },
-        )
+                encode_file(Path::new(output_path), &processed, &out_opts)?;
+            }
+
+            Ok((processed.format(), processed.frames()))
+        })
         .map_err(core_err_to_py)?;
 
     let duration_secs = if fmt.sample_rate > 0 {
@@ -367,6 +590,416 @@ fn loudnorm<'py>(
     Ok(dict)
 }
 
+/// Loads an audio file directly into a NumPy `ndarray` with zero temporary files.
+///
+/// Supports O(1) seek slicing for WAV/RF64 (`offset`, `duration`), on-the-fly resampling (`sr`),
+/// mono downmixing (`mono=True`), SoX effects, and both `(frames, channels)` and
+/// `channels_first=True` `(channels, frames)` layouts.
+#[pyfunction]
+#[pyo3(signature = (
+    path,
+    sr = None,
+    mono = false,
+    offset = 0.0,
+    duration = None,
+    dtype = "float32",
+    channels_first = false,
+    effects = None
+))]
+#[allow(clippy::too_many_arguments)]
+fn load<'py>(
+    py: Python<'py>,
+    path: &str,
+    sr: Option<u32>,
+    mono: bool,
+    offset: f64,
+    duration: Option<f64>,
+    dtype: &str,
+    channels_first: bool,
+    effects: Option<EffectsArg>,
+) -> PyResult<(Bound<'py, PyAny>, u32)> {
+    let dt = ArrayDtype::parse(dtype)?;
+    let _ = import_numpy(py)?;
+
+    let (raw, frames, fmt) = py
+        .allow_threads(|| -> std::result::Result<(Vec<u8>, usize, AudioFormat), CoreError> {
+            let (_, buffer) =
+                decode_file_slice(Path::new(path), &FileFormatOptions::default(), offset, duration)?;
+            let mut chain = parse_effects_arg(effects)?;
+            let processed = chain.process_all(buffer)?;
+            let target_ch = if mono { Some(1) } else { None };
+            let processed = apply_post_format_overrides(processed, sr, target_ch)?;
+            let fmt = processed.format();
+            let frames = processed.frames();
+            let raw = pack_buffer_bytes(&processed, dt, channels_first);
+            Ok((raw, frames, fmt))
+        })
+        .map_err(core_err_to_py)?;
+
+    let arr = bytes_to_numpy(py, &raw, frames, fmt.channels, dt, channels_first)?;
+    Ok((arr, fmt.sample_rate))
+}
+
+/// Loads in-memory audio bytes directly into a NumPy `ndarray` with zero temporary files.
+#[pyfunction]
+#[pyo3(signature = (
+    data,
+    sr = None,
+    mono = false,
+    offset = 0.0,
+    duration = None,
+    dtype = "float32",
+    channels_first = false,
+    effects = None
+))]
+#[allow(clippy::too_many_arguments)]
+fn load_bytes<'py>(
+    py: Python<'py>,
+    data: &[u8],
+    sr: Option<u32>,
+    mono: bool,
+    offset: f64,
+    duration: Option<f64>,
+    dtype: &str,
+    channels_first: bool,
+    effects: Option<EffectsArg>,
+) -> PyResult<(Bound<'py, PyAny>, u32)> {
+    let dt = ArrayDtype::parse(dtype)?;
+    let _ = import_numpy(py)?;
+
+    let (raw, frames, fmt) = py
+        .allow_threads(|| -> std::result::Result<(Vec<u8>, usize, AudioFormat), CoreError> {
+            let (_, buffer) =
+                decode_bytes_slice(data, &FileFormatOptions::default(), offset, duration)?;
+            let mut chain = parse_effects_arg(effects)?;
+            let processed = chain.process_all(buffer)?;
+            let target_ch = if mono { Some(1) } else { None };
+            let processed = apply_post_format_overrides(processed, sr, target_ch)?;
+            let fmt = processed.format();
+            let frames = processed.frames();
+            let raw = pack_buffer_bytes(&processed, dt, channels_first);
+            Ok((raw, frames, fmt))
+        })
+        .map_err(core_err_to_py)?;
+
+    let arr = bytes_to_numpy(py, &raw, frames, fmt.channels, dt, channels_first)?;
+    Ok((arr, fmt.sample_rate))
+}
+
+/// Saves a NumPy `ndarray` or PyTorch `Tensor` atomically to an audio file (WAV, FLAC, AIFF, RAW).
+#[pyfunction]
+#[pyo3(signature = (
+    path,
+    samples,
+    sample_rate,
+    bits_per_sample = 16,
+    format = None,
+    channels_first = false
+))]
+fn save<'py>(
+    py: Python<'py>,
+    path: &str,
+    samples: &Bound<'py, PyAny>,
+    sample_rate: u32,
+    bits_per_sample: u32,
+    format: Option<String>,
+    channels_first: bool,
+) -> PyResult<Bound<'py, PyDict>> {
+    let buffer = py_array_to_buffer(py, samples, sample_rate, channels_first)?;
+    let fmt = buffer.format();
+    let frames = buffer.frames();
+
+    py.allow_threads(|| -> std::result::Result<(), CoreError> {
+        let mut out_opts = FileFormatOptions {
+            bits_per_sample: Some(bits_per_sample),
+            ..Default::default()
+        };
+        if let Some(fmt_name) = format {
+            out_opts.file_format = Some(FileFormat::from_sox_name(&fmt_name)?);
+        }
+        encode_file(Path::new(path), &buffer, &out_opts)
+    })
+    .map_err(core_err_to_py)?;
+
+    let duration_secs = if fmt.sample_rate > 0 {
+        (frames as f64) / f64::from(fmt.sample_rate)
+    } else {
+        0.0
+    };
+
+    let dict = PyDict::new(py);
+    dict.set_item("path", path)?;
+    dict.set_item("sample_rate", fmt.sample_rate)?;
+    dict.set_item("channels", fmt.channels)?;
+    dict.set_item("frames", frames)?;
+    dict.set_item("duration_secs", duration_secs)?;
+    Ok(dict)
+}
+
+/// Runs a SoX DSP effect chain directly on an in-memory NumPy `ndarray` or PyTorch `Tensor`
+/// and returns `(processed_array, output_sample_rate)` with zero temporary files.
+#[pyfunction]
+#[pyo3(signature = (
+    samples,
+    sample_rate,
+    effects = None,
+    target_sr = None,
+    mono = false,
+    dtype = "float32",
+    channels_first = false
+))]
+#[allow(clippy::too_many_arguments)]
+fn process_array<'py>(
+    py: Python<'py>,
+    samples: &Bound<'py, PyAny>,
+    sample_rate: u32,
+    effects: Option<EffectsArg>,
+    target_sr: Option<u32>,
+    mono: bool,
+    dtype: &str,
+    channels_first: bool,
+) -> PyResult<(Bound<'py, PyAny>, u32)> {
+    let dt = ArrayDtype::parse(dtype)?;
+    let buffer = py_array_to_buffer(py, samples, sample_rate, channels_first)?;
+
+    let (raw, frames, fmt) = py
+        .allow_threads(|| -> std::result::Result<(Vec<u8>, usize, AudioFormat), CoreError> {
+            let mut chain = parse_effects_arg(effects)?;
+            let processed = chain.process_all(buffer)?;
+            let target_ch = if mono { Some(1) } else { None };
+            let processed = apply_post_format_overrides(processed, target_sr, target_ch)?;
+            let fmt = processed.format();
+            let frames = processed.frames();
+            let raw = pack_buffer_bytes(&processed, dt, channels_first);
+            Ok((raw, frames, fmt))
+        })
+        .map_err(core_err_to_py)?;
+
+    let arr = bytes_to_numpy(py, &raw, frames, fmt.channels, dt, channels_first)?;
+    Ok((arr, fmt.sample_rate))
+}
+
+/// Splits an audio file into non-silent segments using windowed RMS detection.
+///
+/// Optionally returns each segment's NumPy array (`include_audio=True`) and/or writes
+/// numbered audio files (`0001.wav`, `0002.wav`, ...) into `out_dir`.
+#[pyfunction]
+#[pyo3(name = "split_silence")]
+#[pyo3(signature = (
+    path,
+    threshold_db = -40.0,
+    min_silence_secs = 0.3,
+    min_speech_secs = 0.25,
+    keep_silence_secs = 0.05,
+    frame_ms = 20.0,
+    hop_ms = 10.0,
+    sr = None,
+    mono = false,
+    include_audio = false,
+    dtype = "float32",
+    channels_first = false,
+    out_dir = None,
+    out_format = "wav"
+))]
+#[allow(clippy::too_many_arguments)]
+fn py_split_silence<'py>(
+    py: Python<'py>,
+    path: &str,
+    threshold_db: f64,
+    min_silence_secs: f64,
+    min_speech_secs: f64,
+    keep_silence_secs: f64,
+    frame_ms: f64,
+    hop_ms: f64,
+    sr: Option<u32>,
+    mono: bool,
+    include_audio: bool,
+    dtype: &str,
+    channels_first: bool,
+    out_dir: Option<&str>,
+    out_format: &str,
+) -> PyResult<Bound<'py, PyList>> {
+    let dt = ArrayDtype::parse(dtype)?;
+    if include_audio {
+        let _ = import_numpy(py)?;
+    }
+
+    let cfg = SplitSilenceConfig {
+        threshold_db,
+        min_silence_secs,
+        min_speech_secs,
+        keep_silence_secs,
+        frame_ms,
+        hop_ms,
+    };
+
+    let (fmt, results) = py
+        .allow_threads(
+            || -> std::result::Result<
+                (
+                    AudioFormat,
+                    Vec<(SilenceSegment, Option<(Vec<u8>, usize)>, Option<PathBuf>)>,
+                ),
+                CoreError,
+            > {
+                let (in_meta, buffer) =
+                    decode_file(Path::new(path), &FileFormatOptions::default())?;
+                let target_ch = if mono { Some(1) } else { None };
+                let buffer = apply_post_format_overrides(buffer, sr, target_ch)?;
+                let fmt = buffer.format();
+                let segments = split_silence(&buffer, &cfg)?;
+
+                let need_buffers = include_audio || out_dir.is_some();
+                let seg_buffers = if need_buffers {
+                    extract_segments(&buffer, &segments)?
+                } else {
+                    Vec::new()
+                };
+
+                let target_file_fmt = if out_dir.is_some() {
+                    Some(FileFormat::from_sox_name(out_format)?)
+                } else {
+                    None
+                };
+                if let Some(dir) = out_dir {
+                    fs::create_dir_all(dir)?;
+                }
+
+                let mut out = Vec::with_capacity(segments.len());
+                for (idx, seg) in segments.into_iter().enumerate() {
+                    let packed = if include_audio {
+                        let sb = &seg_buffers[idx];
+                        Some((pack_buffer_bytes(sb, dt, channels_first), sb.frames()))
+                    } else {
+                        None
+                    };
+                    let saved = if let (Some(dir), Some(ff)) = (out_dir, target_file_fmt) {
+                        let ext = ff.as_sox_name();
+                        let file_path = Path::new(dir).join(format!("{:04}.{ext}", idx + 1));
+                        let out_opts = FileFormatOptions {
+                            file_format: Some(ff),
+                            bits_per_sample: Some(match in_meta.bits_per_sample {
+                                16 | 24 | 32 => in_meta.bits_per_sample,
+                                _ => 16,
+                            }),
+                            ..Default::default()
+                        };
+                        encode_file(&file_path, &seg_buffers[idx], &out_opts)?;
+                        Some(file_path)
+                    } else {
+                        None
+                    };
+                    out.push((seg, packed, saved));
+                }
+
+                Ok((fmt, out))
+            },
+        )
+        .map_err(core_err_to_py)?;
+
+    let py_list = PyList::empty(py);
+    for (seg, packed_opt, saved_opt) in results {
+        let audio_arr = match packed_opt {
+            Some((raw, frames)) => {
+                Some(bytes_to_numpy(py, &raw, frames, fmt.channels, dt, channels_first)?)
+            }
+            None => None,
+        };
+        let dict = segment_to_dict(
+            py,
+            &seg,
+            fmt.sample_rate,
+            fmt.channels,
+            audio_arr,
+            saved_opt.as_deref(),
+        )?;
+        py_list.append(dict)?;
+    }
+
+    Ok(py_list)
+}
+
+/// Splits an in-memory NumPy `ndarray` or PyTorch `Tensor` into non-silent segments.
+#[pyfunction]
+#[pyo3(signature = (
+    samples,
+    sample_rate,
+    threshold_db = -40.0,
+    min_silence_secs = 0.3,
+    min_speech_secs = 0.25,
+    keep_silence_secs = 0.05,
+    frame_ms = 20.0,
+    hop_ms = 10.0,
+    include_audio = false,
+    dtype = "float32",
+    channels_first = false
+))]
+#[allow(clippy::too_many_arguments)]
+fn split_silence_array<'py>(
+    py: Python<'py>,
+    samples: &Bound<'py, PyAny>,
+    sample_rate: u32,
+    threshold_db: f64,
+    min_silence_secs: f64,
+    min_speech_secs: f64,
+    keep_silence_secs: f64,
+    frame_ms: f64,
+    hop_ms: f64,
+    include_audio: bool,
+    dtype: &str,
+    channels_first: bool,
+) -> PyResult<Bound<'py, PyList>> {
+    let dt = ArrayDtype::parse(dtype)?;
+    let buffer = py_array_to_buffer(py, samples, sample_rate, channels_first)?;
+    let fmt = buffer.format();
+    let cfg = SplitSilenceConfig {
+        threshold_db,
+        min_silence_secs,
+        min_speech_secs,
+        keep_silence_secs,
+        frame_ms,
+        hop_ms,
+    };
+
+    let results = py
+        .allow_threads(
+            || -> std::result::Result<Vec<(SilenceSegment, Option<(Vec<u8>, usize)>)>, CoreError> {
+                let segments = split_silence(&buffer, &cfg)?;
+                let seg_buffers = if include_audio {
+                    extract_segments(&buffer, &segments)?
+                } else {
+                    Vec::new()
+                };
+                let mut out = Vec::with_capacity(segments.len());
+                for (idx, seg) in segments.into_iter().enumerate() {
+                    let packed = if include_audio {
+                        let sb = &seg_buffers[idx];
+                        Some((pack_buffer_bytes(sb, dt, channels_first), sb.frames()))
+                    } else {
+                        None
+                    };
+                    out.push((seg, packed));
+                }
+                Ok(out)
+            },
+        )
+        .map_err(core_err_to_py)?;
+
+    let py_list = PyList::empty(py);
+    for (seg, packed_opt) in results {
+        let audio_arr = match packed_opt {
+            Some((raw, frames)) => {
+                Some(bytes_to_numpy(py, &raw, frames, fmt.channels, dt, channels_first)?)
+            }
+            None => None,
+        };
+        let dict = segment_to_dict(py, &seg, fmt.sample_rate, fmt.channels, audio_arr, None)?;
+        py_list.append(dict)?;
+    }
+
+    Ok(py_list)
+}
+
 #[pymodule]
 fn unsetsox(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(info, m)?)?;
@@ -374,5 +1007,11 @@ fn unsetsox(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(convert, m)?)?;
     m.add_function(wrap_pyfunction!(process_bytes, m)?)?;
     m.add_function(wrap_pyfunction!(loudnorm, m)?)?;
+    m.add_function(wrap_pyfunction!(load, m)?)?;
+    m.add_function(wrap_pyfunction!(load_bytes, m)?)?;
+    m.add_function(wrap_pyfunction!(save, m)?)?;
+    m.add_function(wrap_pyfunction!(process_array, m)?)?;
+    m.add_function(wrap_pyfunction!(py_split_silence, m)?)?;
+    m.add_function(wrap_pyfunction!(split_silence_array, m)?)?;
     Ok(())
 }

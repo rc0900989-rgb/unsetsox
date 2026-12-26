@@ -73,6 +73,25 @@ impl WavStreamReader {
         }
     }
 
+    /// Seeks forward by up to `frames` frames in O(1) without decoding skipped audio.
+    /// Returns the actual number of frames skipped.
+    pub fn skip_frames(&mut self, frames: u64) -> Result<u64> {
+        if frames == 0 || self.frame_bytes == 0 {
+            return Ok(0);
+        }
+        let avail_frames = self.data_remaining / (self.frame_bytes as u64);
+        let to_skip = frames.min(avail_frames);
+        if to_skip == 0 {
+            return Ok(0);
+        }
+        let skip_bytes = to_skip.saturating_mul(self.frame_bytes as u64);
+        let seek_delta = i64::try_from(skip_bytes)
+            .map_err(|_| CoreError::LimitExceeded("WAV seek offset overflow".to_string()))?;
+        self.file.seek(SeekFrom::Current(seek_delta))?;
+        self.data_remaining = self.data_remaining.saturating_sub(skip_bytes);
+        Ok(to_skip)
+    }
+
     /// Reads up to `min(STREAM_CHUNK_FRAMES, dst.len() / channels)` frames into `dst`,
     /// returning the number of frames decoded (`0` on EOF).
     ///

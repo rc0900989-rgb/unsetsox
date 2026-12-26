@@ -141,3 +141,107 @@ def test_info_bytes_and_process_bytes() -> None:
 
     pitch_wav = unsetsox.process_bytes(raw_wav, effects=["pitch 1200"], out_format="wav")
     assert abs(unsetsox.info_bytes(pitch_wav)["samples"] - 24000) <= 4
+
+
+def test_convert_accepts_flat_effect_strings(tmp_path: Path) -> None:
+    in_wav = tmp_path / "in.wav"
+    out_flac = tmp_path / "out.flac"
+    _write_sine_wav(in_wav, sr=48000, channels=2, secs=0.25, freq=440.0, rms_db=-12.0)
+
+    res = unsetsox.convert(
+        str(in_wav),
+        str(out_flac),
+        effects=["rate 16000", "gain -3"],
+    )
+    assert out_flac.exists()
+    assert res["sample_rate"] == 16000
+    assert res["channels"] == 2
+
+
+def test_numpy_load_slice_save_and_process_array(tmp_path: Path) -> None:
+    np = pytest.importorskip("numpy")
+
+    in_wav = tmp_path / "stereo_48k.wav"
+    _write_sine_wav(in_wav, sr=48000, channels=2, secs=1.0, freq=440.0, rms_db=-12.0)
+
+    # 1. Exact O(1) WAV slice + resample + mono downmix -> 1D float32
+    y, sr = unsetsox.load(str(in_wav), sr=16000, mono=True, offset=0.25, duration=0.5)
+    assert sr == 16000
+    assert y.dtype == np.float32
+    assert y.ndim == 1
+    assert abs(y.shape[0] - 8000) <= 4
+
+    # 2. Stereo channels_first=True (torchaudio layout)
+    y_cf, sr_cf = unsetsox.load(str(in_wav), channels_first=True, offset=0.1, duration=0.2)
+    assert sr_cf == 48000
+    assert y_cf.shape == (2, 9600)
+
+    # 3. load_bytes with offset/duration
+    raw_bytes = in_wav.read_bytes()
+    y_mem, sr_mem = unsetsox.load_bytes(raw_bytes, mono=True, offset=0.2, duration=0.3, dtype="float64")
+    assert sr_mem == 48000
+    assert y_mem.dtype == np.float64
+    assert y_mem.shape == (14400,)
+
+    # 4. process_array in memory (no temp files)
+    y_proc, sr_proc = unsetsox.process_array(
+        y_cf,
+        48000,
+        effects=["gain -6", "reverse"],
+        target_sr=24000,
+        mono=True,
+        channels_first=True,
+    )
+    assert sr_proc == 24000
+    assert y_proc.shape[0] == 1
+    assert abs(y_proc.shape[1] - 4800) <= 4
+
+    # 5. save() round-trip to FLAC
+    out_flac = tmp_path / "saved.flac"
+    saved = unsetsox.save(str(out_flac), y, sr, bits_per_sample=16)
+    assert out_flac.exists()
+    assert saved["sample_rate"] == 16000
+    assert saved["channels"] == 1
+    assert unsetsox.info(str(out_flac))["format"] == "flac"
+
+
+def test_split_silence_file_and_array(tmp_path: Path) -> None:
+    np = pytest.importorskip("numpy")
+
+    sr = 16000
+    t_tone = np.arange(int(0.6 * sr), dtype=np.float32) / sr
+    tone = (0.5 * np.sin(2.0 * np.pi * 440.0 * t_tone)).astype(np.float32)
+    silence = np.zeros(int(0.5 * sr), dtype=np.float32)
+    signal = np.concatenate([silence, tone, silence, tone, silence])
+
+    wav_path = tmp_path / "two_utterances.wav"
+    unsetsox.save(str(wav_path), signal, sr)
+
+    seg_dir = tmp_path / "segments"
+    segs = unsetsox.split_silence(
+        str(wav_path),
+        threshold_db=-35.0,
+        min_silence_secs=0.3,
+        min_speech_secs=0.2,
+        keep_silence_secs=0.05,
+        include_audio=True,
+        out_dir=str(seg_dir),
+    )
+    assert len(segs) == 2
+    assert abs(segs[0]["start_secs"] - 0.45) < 0.05
+    assert abs(segs[0]["end_secs"] - 1.15) < 0.05
+    assert isinstance(segs[0]["audio"], np.ndarray)
+    assert Path(segs[0]["path"]).exists()
+    assert Path(segs[1]["path"]).exists()
+
+    arr_segs = unsetsox.split_silence_array(
+        signal,
+        sr,
+        threshold_db=-35.0,
+        min_silence_secs=0.3,
+        min_speech_secs=0.2,
+        keep_silence_secs=0.05,
+        include_audio=True,
+    )
+    assert len(arr_segs) == 2
+    assert arr_segs[0]["audio"].ndim == 1

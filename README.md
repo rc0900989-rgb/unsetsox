@@ -54,6 +54,21 @@ with open("in.wav", "rb") as f:
 
 meta = unsetsox.info_bytes(raw)
 out_bytes = unsetsox.process_bytes(raw, effects=["trim 0 5", "norm"], out_format="flac")
+
+# Zero-temp-file NumPy / AI pipeline API (O(1) WAV seek + GIL released)
+y, sr = unsetsox.load("long.wav", sr=16000, mono=True, offset=12.5, duration=5.0)
+y_clean, sr = unsetsox.process_array(y, sr, effects=["highpass 80", "loudnorm -14 -1"])
+unsetsox.save("clean.flac", y_clean, sr)
+
+# Automatic RMS silence segmentation (timestamps + optional arrays / exported files)
+segments = unsetsox.split_silence(
+    "podcast.wav",
+    threshold_db=-40.0,
+    min_silence_secs=0.3,
+    min_speech_secs=0.25,
+    include_audio=True,
+    out_dir="./chunks",
+)
 ```
 
 ## What it does
