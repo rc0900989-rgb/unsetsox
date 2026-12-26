@@ -12,7 +12,7 @@ use std::time::Instant;
 use unsetsox::parser::{parse_batch_args, parse_sox_args, BatchCommand};
 use unsetsox_core::{
     build_effect, combine_buffers, decode_bytes, decode_file, encode_bytes, encode_file,
-    try_stream_wav_to_wav, EffectChain, FileFormat, FileFormatOptions,
+    try_stream_wav_to_wav, AudioBuffer, EffectChain, FileFormat, FileFormatOptions,
 };
 
 /// Maximum bytes accepted from stdin to keep memory bounded on untrusted pipes (256 MiB).
@@ -65,6 +65,34 @@ fn output_extension_for(fmt: FileFormat) -> &'static str {
     }
 }
 
+fn apply_output_format_overrides(
+    buffer: AudioBuffer,
+    out_opts: &FileFormatOptions,
+) -> std::result::Result<AudioBuffer, String> {
+    let mut post_chain = EffectChain::new();
+    let mut needs_post = false;
+    if let Some(target_sr) = out_opts.sample_rate {
+        if target_sr != buffer.format().sample_rate {
+            let eff = build_effect("rate", &[target_sr.to_string()]).map_err(|e| e.to_string())?;
+            post_chain.push(eff);
+            needs_post = true;
+        }
+    }
+    if let Some(target_ch) = out_opts.channels {
+        if target_ch != buffer.format().channels {
+            let eff =
+                build_effect("channels", &[target_ch.to_string()]).map_err(|e| e.to_string())?;
+            post_chain.push(eff);
+            needs_post = true;
+        }
+    }
+    if needs_post {
+        post_chain.process_all(buffer).map_err(|e| e.to_string())
+    } else {
+        Ok(buffer)
+    }
+}
+
 fn process_single_batch_file(
     batch: &BatchCommand,
     rel_path: &Path,
@@ -88,6 +116,7 @@ fn process_single_batch_file(
         chain.push(eff);
     }
     let processed = chain.process_all(buffer).map_err(|e| e.to_string())?;
+    let processed = apply_output_format_overrides(processed, &batch.output_opts)?;
 
     let mut out_opts = batch.output_opts.clone();
     if out_opts.bits_per_sample.is_none() {
@@ -285,6 +314,7 @@ fn run() -> Result<CliOutcome, String> {
     }
 
     let processed = chain.process_all(buffer).map_err(|e| e.to_string())?;
+    let processed = apply_output_format_overrides(processed, &cmd.output_opts)?;
 
     let mut out_opts = cmd.output_opts.clone();
     if out_opts.bits_per_sample.is_none() {

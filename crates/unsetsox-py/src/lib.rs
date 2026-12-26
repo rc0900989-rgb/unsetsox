@@ -15,7 +15,7 @@ use pyo3::types::{PyBytes, PyDict};
 
 use unsetsox_core::{
     build_effect, decode_bytes, decode_file, encode_bytes, encode_file, inspect_bytes,
-    inspect_file, measure_loudness, AudioMetadata, CoreError, EffectChain, FileFormat,
+    inspect_file, measure_loudness, AudioBuffer, AudioMetadata, CoreError, EffectChain, FileFormat,
     FileFormatOptions,
 };
 
@@ -44,6 +44,21 @@ const KNOWN_EFFECTS: &[&str] = &[
     "pitch",
     "reverse",
 ];
+
+/// Option flags that take a following argument token, so a value matching a known
+/// effect name (e.g. `spectrogram -t gain`) is not mis-split as a new effect.
+const VALUE_FLAGS: &[&str] = &["-t", "-o", "-c", "-d", "-w", "-x", "-y", "-z", "-q"];
+
+/// Accepts both flat (`["rate 48000", "gain -3"]` or `["rate", "48000", "gain", "-3"]`)
+/// and nested (`[["rate", "48000"], ["gain", "-3"]]`) effect specifications.
+///
+/// `Flat` is listed first because in Python a `str` is itself a `Sequence[str]`, so trying
+/// `Nested` first would unpack `"rate 48000"` into single-character strings.
+#[derive(FromPyObject)]
+enum EffectsArg {
+    Flat(Vec<String>),
+    Nested(Vec<Vec<String>>),
+}
 
 fn core_err_to_py(err: CoreError) -> PyErr {
     match err {
@@ -94,7 +109,7 @@ fn metadata_to_dict<'py>(
 /// Parses a flat or space-separated `list[str]` of SoX effect tokens into an `EffectChain`.
 ///
 /// Accepts both `["gain", "-3", "reverse"]` and `["gain -3", "reverse"]`.
-fn parse_flat_effects(effects: &[String]) -> PyResult<EffectChain> {
+fn parse_flat_effects(effects: &[String]) -> std::result::Result<EffectChain, CoreError> {
     let mut tokens: Vec<String> = Vec::new();
     for entry in effects {
         for tok in entry.split_whitespace() {
@@ -106,30 +121,86 @@ fn parse_flat_effects(effects: &[String]) -> PyResult<EffectChain> {
     let mut i = 0usize;
     while i < tokens.len() {
         let name = &tokens[i];
-        let mut args = Vec::new();
+        let mut args: Vec<String> = Vec::new();
         i += 1;
-        while i < tokens.len() && !KNOWN_EFFECTS.contains(&tokens[i].as_str()) {
+        while i < tokens.len() {
+            let prev_takes_val = args
+                .last()
+                .is_some_and(|prev| VALUE_FLAGS.contains(&prev.as_str()));
+            if !prev_takes_val && KNOWN_EFFECTS.contains(&tokens[i].as_str()) {
+                break;
+            }
             args.push(tokens[i].clone());
             i += 1;
         }
-        let eff = build_effect(name, &args).map_err(core_err_to_py)?;
+        let eff = build_effect(name, &args)?;
         chain.push(eff);
     }
     Ok(chain)
 }
 
+fn parse_effects_arg(effects: Option<EffectsArg>) -> std::result::Result<EffectChain, CoreError> {
+    match effects {
+        None => Ok(EffectChain::new()),
+        Some(EffectsArg::Flat(list)) if list.is_empty() => Ok(EffectChain::new()),
+        Some(EffectsArg::Flat(list)) => parse_flat_effects(&list),
+        Some(EffectsArg::Nested(specs)) => {
+            let mut chain = EffectChain::new();
+            for spec in specs {
+                let Some((name, args)) = spec.split_first() else {
+                    return Err(CoreError::InvalidInput(
+                        "each effect entry must be a non-empty list [name, ...args]".to_string(),
+                    ));
+                };
+                let eff = build_effect(name, args)?;
+                chain.push(eff);
+            }
+            Ok(chain)
+        }
+    }
+}
+
+fn apply_post_format_overrides(
+    buffer: AudioBuffer,
+    sample_rate: Option<u32>,
+    channels: Option<u32>,
+) -> std::result::Result<AudioBuffer, CoreError> {
+    let mut post_chain = EffectChain::new();
+    let mut needs_post = false;
+    if let Some(sr) = sample_rate {
+        if sr != buffer.format().sample_rate {
+            post_chain.push(build_effect("rate", &[sr.to_string()])?);
+            needs_post = true;
+        }
+    }
+    if let Some(ch) = channels {
+        if ch != buffer.format().channels {
+            post_chain.push(build_effect("channels", &[ch.to_string()])?);
+            needs_post = true;
+        }
+    }
+    if needs_post {
+        post_chain.process_all(buffer)
+    } else {
+        Ok(buffer)
+    }
+}
+
 /// Inspects an audio file and returns a metadata dictionary matching `unsetsoxi --json`.
 #[pyfunction]
 fn info<'py>(py: Python<'py>, path: &str) -> PyResult<Bound<'py, PyDict>> {
-    let meta =
-        inspect_file(Path::new(path), &FileFormatOptions::default()).map_err(core_err_to_py)?;
+    let meta = py
+        .allow_threads(|| inspect_file(Path::new(path), &FileFormatOptions::default()))
+        .map_err(core_err_to_py)?;
     metadata_to_dict(py, Some(path), &meta)
 }
 
 /// Inspects in-memory audio bytes with zero temporary files.
 #[pyfunction]
 fn info_bytes<'py>(py: Python<'py>, data: &[u8]) -> PyResult<Bound<'py, PyDict>> {
-    let meta = inspect_bytes(data, &FileFormatOptions::default()).map_err(core_err_to_py)?;
+    let meta = py
+        .allow_threads(|| inspect_bytes(data, &FileFormatOptions::default()))
+        .map_err(core_err_to_py)?;
     metadata_to_dict(py, None, &meta)
 }
 
@@ -140,30 +211,29 @@ fn info_bytes<'py>(py: Python<'py>, data: &[u8]) -> PyResult<Bound<'py, PyDict>>
 fn process_bytes<'py>(
     py: Python<'py>,
     data: &[u8],
-    effects: Option<Vec<String>>,
+    effects: Option<EffectsArg>,
     out_format: &str,
 ) -> PyResult<Bound<'py, PyBytes>> {
-    let (in_meta, buffer) =
-        decode_bytes(data, &FileFormatOptions::default()).map_err(core_err_to_py)?;
+    let encoded = py
+        .allow_threads(|| -> std::result::Result<Vec<u8>, CoreError> {
+            let (in_meta, buffer) = decode_bytes(data, &FileFormatOptions::default())?;
+            let mut chain = parse_effects_arg(effects)?;
+            let processed = chain.process_all(buffer)?;
 
-    let mut chain = match effects {
-        Some(ref list) if !list.is_empty() => parse_flat_effects(list)?,
-        _ => EffectChain::new(),
-    };
-    let processed = chain.process_all(buffer).map_err(core_err_to_py)?;
-
-    let target_fmt = FileFormat::from_sox_name(out_format).map_err(core_err_to_py)?;
-    let out_opts = FileFormatOptions {
-        file_format: Some(target_fmt),
-        bits_per_sample: Some(match in_meta.bits_per_sample {
-            16 | 24 | 32 => in_meta.bits_per_sample,
-            _ => 16,
-        }),
-        metadata_annotations: in_meta.annotations,
-        aiff_extra_chunks: in_meta.aiff_extra_chunks,
-        ..Default::default()
-    };
-    let encoded = encode_bytes(&processed, &out_opts).map_err(core_err_to_py)?;
+            let target_fmt = FileFormat::from_sox_name(out_format)?;
+            let out_opts = FileFormatOptions {
+                file_format: Some(target_fmt),
+                bits_per_sample: Some(match in_meta.bits_per_sample {
+                    16 | 24 | 32 => in_meta.bits_per_sample,
+                    _ => 16,
+                }),
+                metadata_annotations: in_meta.annotations,
+                aiff_extra_chunks: in_meta.aiff_extra_chunks,
+                ..Default::default()
+            };
+            encode_bytes(&processed, &out_opts)
+        })
+        .map_err(core_err_to_py)?;
     Ok(PyBytes::new(py, &encoded))
 }
 
@@ -183,61 +253,42 @@ fn convert<'py>(
     py: Python<'py>,
     input_path: &str,
     output_path: &str,
-    effects: Option<Vec<Vec<String>>>,
+    effects: Option<EffectsArg>,
     sample_rate: Option<u32>,
     channels: Option<u32>,
     bits_per_sample: Option<u32>,
     format: Option<String>,
 ) -> PyResult<Bound<'py, PyDict>> {
-    let (in_meta, buffer) = decode_file(Path::new(input_path), &FileFormatOptions::default())
+    let (fmt, frames) = py
+        .allow_threads(
+            || -> std::result::Result<(unsetsox_core::AudioFormat, usize), CoreError> {
+                let (in_meta, buffer) =
+                    decode_file(Path::new(input_path), &FileFormatOptions::default())?;
+                let mut chain = parse_effects_arg(effects)?;
+                let processed = chain.process_all(buffer)?;
+                let processed = apply_post_format_overrides(processed, sample_rate, channels)?;
+
+                if output_path != "-n" {
+                    let mut out_opts = FileFormatOptions::default();
+                    if let Some(fmt_name) = format {
+                        out_opts.file_format = Some(FileFormat::from_sox_name(&fmt_name)?);
+                    }
+                    out_opts.bits_per_sample =
+                        Some(bits_per_sample.unwrap_or(match in_meta.bits_per_sample {
+                            16 | 24 | 32 => in_meta.bits_per_sample,
+                            _ => 16,
+                        }));
+                    out_opts.metadata_annotations = in_meta.annotations;
+                    out_opts.aiff_extra_chunks = in_meta.aiff_extra_chunks;
+
+                    encode_file(Path::new(output_path), &processed, &out_opts)?;
+                }
+
+                Ok((processed.format(), processed.frames()))
+            },
+        )
         .map_err(core_err_to_py)?;
 
-    let mut chain = EffectChain::new();
-    if let Some(effect_specs) = effects {
-        for spec in effect_specs {
-            let Some((name, args)) = spec.split_first() else {
-                return Err(PyValueError::new_err(
-                    "each effect entry must be a non-empty list [name, ...args]",
-                ));
-            };
-            let eff = build_effect(name, args).map_err(core_err_to_py)?;
-            chain.push(eff);
-        }
-    }
-
-    if let Some(sr) = sample_rate {
-        if sr != buffer.format().sample_rate {
-            let eff = build_effect("rate", &[sr.to_string()]).map_err(core_err_to_py)?;
-            chain.push(eff);
-        }
-    }
-    if let Some(ch) = channels {
-        if ch != buffer.format().channels {
-            let eff = build_effect("channels", &[ch.to_string()]).map_err(core_err_to_py)?;
-            chain.push(eff);
-        }
-    }
-
-    let processed = chain.process_all(buffer).map_err(core_err_to_py)?;
-
-    if output_path != "-n" {
-        let mut out_opts = FileFormatOptions::default();
-        if let Some(fmt_name) = format {
-            out_opts.file_format =
-                Some(FileFormat::from_sox_name(&fmt_name).map_err(core_err_to_py)?);
-        }
-        out_opts.bits_per_sample = Some(bits_per_sample.unwrap_or(match in_meta.bits_per_sample {
-            16 | 24 | 32 => in_meta.bits_per_sample,
-            _ => 16,
-        }));
-        out_opts.metadata_annotations = in_meta.annotations;
-        out_opts.aiff_extra_chunks = in_meta.aiff_extra_chunks;
-
-        encode_file(Path::new(output_path), &processed, &out_opts).map_err(core_err_to_py)?;
-    }
-
-    let fmt = processed.format();
-    let frames = processed.frames();
     let duration_secs = if fmt.sample_rate > 0 {
         (frames as f64) / f64::from(fmt.sample_rate)
     } else {
@@ -265,37 +316,47 @@ fn loudnorm<'py>(
     target_lufs: f64,
     max_tp_dbtp: f64,
 ) -> PyResult<Bound<'py, PyDict>> {
-    let (in_meta, buffer) = decode_file(Path::new(input_path), &FileFormatOptions::default())
+    let (in_report, out_report_opt) = py
+        .allow_threads(|| -> std::result::Result<_, CoreError> {
+            let (in_meta, buffer) =
+                decode_file(Path::new(input_path), &FileFormatOptions::default())?;
+            let in_report = measure_loudness(&buffer);
+
+            let out_report_opt = if let Some(out_p) = output_path {
+                let mut chain = EffectChain::new();
+                let eff = build_effect(
+                    "loudnorm",
+                    &[target_lufs.to_string(), max_tp_dbtp.to_string()],
+                )?;
+                chain.push(eff);
+                let processed = chain.process_all(buffer)?;
+                let out_report = measure_loudness(&processed);
+
+                let out_opts = FileFormatOptions {
+                    bits_per_sample: Some(match in_meta.bits_per_sample {
+                        16 | 24 | 32 => in_meta.bits_per_sample,
+                        _ => 16,
+                    }),
+                    metadata_annotations: in_meta.annotations,
+                    aiff_extra_chunks: in_meta.aiff_extra_chunks,
+                    ..Default::default()
+                };
+                encode_file(Path::new(out_p), &processed, &out_opts)?;
+                Some(out_report)
+            } else {
+                None
+            };
+
+            Ok((in_report, out_report_opt))
+        })
         .map_err(core_err_to_py)?;
-    let in_report = measure_loudness(&buffer);
 
     let dict = PyDict::new(py);
     dict.set_item("input_lufs", in_report.integrated_lufs)?;
     dict.set_item("input_true_peak_dbtp", in_report.true_peak_dbtp)?;
     dict.set_item("input_true_peak_linear", in_report.true_peak_linear)?;
 
-    if let Some(out_p) = output_path {
-        let mut chain = EffectChain::new();
-        let eff = build_effect(
-            "loudnorm",
-            &[target_lufs.to_string(), max_tp_dbtp.to_string()],
-        )
-        .map_err(core_err_to_py)?;
-        chain.push(eff);
-        let processed = chain.process_all(buffer).map_err(core_err_to_py)?;
-        let out_report = measure_loudness(&processed);
-
-        let out_opts = FileFormatOptions {
-            bits_per_sample: Some(match in_meta.bits_per_sample {
-                16 | 24 | 32 => in_meta.bits_per_sample,
-                _ => 16,
-            }),
-            metadata_annotations: in_meta.annotations,
-            aiff_extra_chunks: in_meta.aiff_extra_chunks,
-            ..Default::default()
-        };
-        encode_file(Path::new(out_p), &processed, &out_opts).map_err(core_err_to_py)?;
-
+    if let (Some(out_p), Some(out_report)) = (output_path, out_report_opt) {
         dict.set_item("output_path", out_p)?;
         dict.set_item("target_lufs", target_lufs)?;
         dict.set_item("max_tp_dbtp", max_tp_dbtp)?;

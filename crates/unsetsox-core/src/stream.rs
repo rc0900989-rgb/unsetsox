@@ -499,6 +499,11 @@ pub fn try_stream_wav_to_wav(
 
     let mut reader = WavStreamReader::open(in_path)?;
     let fmt = reader.format();
+    if out_opts.sample_rate.is_some_and(|sr| sr != fmt.sample_rate)
+        || out_opts.channels.is_some_and(|ch| ch != fmt.channels)
+    {
+        return Ok(false);
+    }
     let Some(mut chain) = StreamChain::try_build(effects, fmt.sample_rate)? else {
         return Ok(false);
     };

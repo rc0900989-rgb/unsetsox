@@ -130,3 +130,66 @@ fn pipe_speed_tempo_pitch_effects() {
     let frames = pitch_meta.total_frames.expect("pitch frames");
     assert!((frames as isize - 48_000).abs() <= 4);
 }
+
+#[test]
+fn output_rate_and_channels_flags_work_for_single_file_and_batch() {
+    let wav_in = make_sine_wav_bytes(48_000, 2, 0.25, 440.0, 0.5);
+    let tmp = std::env::temp_dir().join(format!(
+        "unsetsox_rc_test_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let in_dir = tmp.join("in");
+    let out_dir = tmp.join("out");
+    std::fs::create_dir_all(&in_dir).expect("create in_dir");
+
+    let in_file = in_dir.join("stereo48k.wav");
+    let single_out = tmp.join("mono16k.wav");
+    std::fs::write(&in_file, &wav_in).expect("write input wav");
+
+    let exe = env!("CARGO_BIN_EXE_unsetsox");
+
+    // 1. Single-file WAV -> WAV with output -r 16000 -c 1 (must bypass O(1) pass-through stream and resample/downmix)
+    let status = Command::new(exe)
+        .args([
+            in_file.to_str().unwrap(),
+            "-r",
+            "16000",
+            "-c",
+            "1",
+            single_out.to_str().unwrap(),
+        ])
+        .status()
+        .expect("run single-file -r/-c");
+    assert!(status.success(), "single-file -r/-c failed");
+
+    let single_bytes = std::fs::read(&single_out).expect("read single_out");
+    let single_meta =
+        inspect_bytes(&single_bytes, &FileFormatOptions::default()).expect("inspect single_out");
+    assert_eq!(single_meta.sample_rate, 16_000);
+    assert_eq!(single_meta.channels, 1);
+
+    // 2. --batch with -r 22050 -c 1
+    let status_batch = Command::new(exe)
+        .args([
+            "--batch",
+            in_dir.to_str().unwrap(),
+            out_dir.to_str().unwrap(),
+            "-r",
+            "22050",
+            "-c",
+            "1",
+        ])
+        .status()
+        .expect("run batch -r/-c");
+    assert!(status_batch.success(), "batch -r/-c failed");
+
+    let batch_out = out_dir.join("stereo48k.wav");
+    let batch_bytes = std::fs::read(&batch_out).expect("read batch_out");
+    let batch_meta =
+        inspect_bytes(&batch_bytes, &FileFormatOptions::default()).expect("inspect batch_out");
+    assert_eq!(batch_meta.sample_rate, 22_050);
+    assert_eq!(batch_meta.channels, 1);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
