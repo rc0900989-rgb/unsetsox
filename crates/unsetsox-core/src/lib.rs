@@ -41,6 +41,7 @@ pub use codec::{
     sniff_magic_bytes,
 };
 pub use combine::{combine_buffers, CombineMode};
+pub use dsp::resample_interleaved_f32;
 pub use effect::{build_effect, Effect, EffectChain};
 pub use error::{CoreError, Result};
 pub use format::{AudioFormat, AudioMetadata, Encoding, Endianness, FileFormat, FileFormatOptions};
@@ -48,8 +49,8 @@ pub use loudnorm::{measure_loudness, LoudnessReport, LoudnormEffect};
 pub use pipeline::AudioBuffer;
 pub use pro_effects::{CompandEffect, DcshiftEffect, DitherEffect};
 pub use segment::{
-    decode_bytes_slice, decode_file_slice, extract_segments, split_silence, SilenceSegment,
-    SplitSilenceConfig,
+    decode_bytes_slice, decode_file_slice, decode_wav_slice_f32, extract_segments, split_silence,
+    SilenceSegment, SplitSilenceConfig,
 };
 pub use spectrogram::{encode_png_rgb, fft_radix2, SpectrogramEffect};
 pub use stream::{

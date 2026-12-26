@@ -2,10 +2,11 @@
 //! `fade`, `highpass`, `lowpass`, `equalizer`, `norm`, `stats`, `silence`, and `rate`.
 
 use std::f64::consts::PI;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::effect::{parse_sox_position, Effect};
 use crate::error::{CoreError, Result};
-use crate::format::AudioFormat;
+use crate::format::{AudioFormat, MAX_BUFFER_SAMPLES};
 use crate::pipeline::AudioBuffer;
 
 // ============================================================================
@@ -1078,6 +1079,287 @@ impl PolyphaseResampler {
         }
         Ok(())
     }
+}
+
+/// Cached single-precision polyphase FIR resampler optimized for AI/ML `f32` pipelines.
+///
+/// Uses Kaiser `beta = 9.0` (~90 dB stopband attenuation) with `0.91` Nyquist passband and
+/// 8-wide padded tap rows so LLVM auto-vectorizes the inner dot product with SIMD instructions.
+struct FastPolyphaseF32 {
+    in_rate: u32,
+    out_rate: u32,
+    half_taps: usize,
+    num_taps: usize,
+    padded_taps: usize,
+    exact_up: u64,
+    exact_down: u64,
+    table: Vec<f32>,
+}
+
+const FAST_F32_CACHE_CAP: usize = 16;
+type FastResamplerCacheEntry = ((u32, u32), Arc<FastPolyphaseF32>);
+static FAST_F32_CACHE: OnceLock<Mutex<Vec<FastResamplerCacheEntry>>> = OnceLock::new();
+
+impl FastPolyphaseF32 {
+    fn get_or_build(in_rate: u32, out_rate: u32) -> Result<Arc<Self>> {
+        let cache = FAST_F32_CACHE.get_or_init(|| Mutex::new(Vec::new()));
+        if let Ok(guard) = cache.lock() {
+            if let Some((_, entry)) = guard.iter().find(|(k, _)| *k == (in_rate, out_rate)) {
+                return Ok(Arc::clone(entry));
+            }
+        }
+        let built = Arc::new(Self::build(in_rate, out_rate)?);
+        if let Ok(mut guard) = cache.lock() {
+            if !guard.iter().any(|(k, _)| *k == (in_rate, out_rate)) {
+                if guard.len() >= FAST_F32_CACHE_CAP {
+                    guard.remove(0);
+                }
+                guard.push(((in_rate, out_rate), Arc::clone(&built)));
+            }
+        }
+        Ok(built)
+    }
+
+    fn build(in_rate: u32, out_rate: u32) -> Result<Self> {
+        let _ = AudioFormat::try_new(in_rate, 1)?;
+        let _ = AudioFormat::try_new(out_rate, 1)?;
+
+        let ratio = f64::from(out_rate) / f64::from(in_rate);
+        let cutoff = 0.91_f64.min(ratio * 0.91);
+        let beta = 9.0_f64;
+        let half_taps = if ratio < 1.0 {
+            (20.0 / ratio).ceil().min(240.0) as usize
+        } else {
+            20usize
+        };
+        let num_taps = half_taps * 2 + 1;
+        let padded_taps = (num_taps + 7) & !7;
+        let i0_beta = bessel_i0(beta);
+
+        let g = gcd_u64(u64::from(in_rate), u64::from(out_rate));
+        let up = u64::from(out_rate) / g;
+        let down = u64::from(in_rate) / g;
+
+        let (exact_up, exact_down, num_phases) = if up <= MAX_EXACT_PHASES {
+            (up, down, up as usize)
+        } else {
+            (0, 0, INTERP_PHASES + 1)
+        };
+
+        let mut table = vec![0.0_f32; num_phases * padded_taps];
+        let half_f = half_taps as f64;
+
+        for p in 0..num_phases {
+            let frac = if exact_up > 0 {
+                let num = ((p as u64) * exact_down) % exact_up;
+                (num as f64) / (exact_up as f64)
+            } else {
+                (p as f64) / (INTERP_PHASES as f64)
+            };
+
+            let row = &mut table[p * padded_taps..p * padded_taps + num_taps];
+            let mut wsum = 0.0_f64;
+            let mut row_f64 = vec![0.0_f64; num_taps];
+            for (t, slot) in row_f64.iter_mut().enumerate() {
+                let k = (t as i64) - (half_taps as i64);
+                let dist = frac - (k as f64);
+                let u = dist / half_f;
+                let w = if u.abs() >= 1.0 {
+                    0.0
+                } else {
+                    let win = bessel_i0(beta * (1.0 - u * u).max(0.0).sqrt()) / i0_beta;
+                    let x = dist * cutoff;
+                    let sinc = if x.abs() < 1e-12 {
+                        1.0
+                    } else {
+                        (PI * x).sin() / (PI * x)
+                    };
+                    sinc * win
+                };
+                *slot = w;
+                wsum += w;
+            }
+            if wsum.abs() > 1e-12 {
+                let inv = 1.0 / wsum;
+                for (dst, &w) in row.iter_mut().zip(row_f64.iter()) {
+                    *dst = (w * inv) as f32;
+                }
+            }
+        }
+
+        Ok(Self {
+            in_rate,
+            out_rate,
+            half_taps,
+            num_taps,
+            padded_taps,
+            exact_up,
+            exact_down,
+            table,
+        })
+    }
+
+    #[inline]
+    fn dot_f32_8(win: &[f32], row: &[f32]) -> f32 {
+        let mut s0 = 0.0_f32;
+        let mut s1 = 0.0_f32;
+        let mut s2 = 0.0_f32;
+        let mut s3 = 0.0_f32;
+        let mut s4 = 0.0_f32;
+        let mut s5 = 0.0_f32;
+        let mut s6 = 0.0_f32;
+        let mut s7 = 0.0_f32;
+        for (x, w) in win.chunks_exact(8).zip(row.chunks_exact(8)) {
+            s0 += x[0] * w[0];
+            s1 += x[1] * w[1];
+            s2 += x[2] * w[2];
+            s3 += x[3] * w[3];
+            s4 += x[4] * w[4];
+            s5 += x[5] * w[5];
+            s6 += x[6] * w[6];
+            s7 += x[7] * w[7];
+        }
+        ((s0 + s1) + (s2 + s3)) + ((s4 + s5) + (s6 + s7))
+    }
+
+    fn process_mono(&self, src: &[f32], out_frames: usize) -> Result<Vec<f32>> {
+        let in_frames = src.len();
+        let mut dst = Vec::new();
+        dst.try_reserve_exact(out_frames)
+            .map_err(|e| CoreError::LimitExceeded(format!("f32 resample alloc failed: {e}")))?;
+        dst.resize(out_frames, 0.0_f32);
+        if in_frames == 0 || out_frames == 0 {
+            return Ok(dst);
+        }
+
+        let ht = self.half_taps as i64;
+        let in_f_i64 = in_frames as i64;
+        let pt = self.padded_taps;
+        let nt = self.num_taps;
+        let inv_ratio = f64::from(self.in_rate) / f64::from(self.out_rate);
+
+        if self.exact_up > 0 {
+            let eu = self.exact_up;
+            let ed = self.exact_down;
+            for (of, out_slot) in dst.iter_mut().enumerate() {
+                let of_u64 = of as u64;
+                let base = ((of_u64 * ed) / eu) as i64;
+                let phase = (of_u64 % eu) as usize;
+                let row = &self.table[phase * pt..(phase + 1) * pt];
+
+                let first = base - ht;
+                if first >= 0 && (first as usize) + pt <= in_frames {
+                    let win = &src[first as usize..first as usize + pt];
+                    *out_slot = Self::dot_f32_8(win, row);
+                } else {
+                    let mut acc = 0.0_f32;
+                    let mut wsum = 0.0_f32;
+                    for (t, &w) in row[..nt].iter().enumerate() {
+                        let idx = first + (t as i64);
+                        if idx >= 0 && idx < in_f_i64 {
+                            acc += src[idx as usize] * w;
+                            wsum += w;
+                        }
+                    }
+                    if wsum.abs() > 1e-6 {
+                        *out_slot = acc / wsum;
+                    }
+                }
+            }
+        } else {
+            for (of, out_slot) in dst.iter_mut().enumerate() {
+                let pos = (of as f64) * inv_ratio;
+                let base = pos.floor() as i64;
+                let frac = pos - (base as f64);
+                let scaled = frac * (INTERP_PHASES as f64);
+                let p0 = (scaled.floor() as usize).min(INTERP_PHASES - 1);
+                let alpha = (scaled - (p0 as f64)) as f32;
+                let one_minus = 1.0_f32 - alpha;
+                let row0 = &self.table[p0 * pt..(p0 + 1) * pt];
+                let row1 = &self.table[(p0 + 1) * pt..(p0 + 2) * pt];
+
+                let first = base - ht;
+                if first >= 0 && (first as usize) + pt <= in_frames {
+                    let win = &src[first as usize..first as usize + pt];
+                    let a0 = Self::dot_f32_8(win, row0);
+                    let a1 = Self::dot_f32_8(win, row1);
+                    *out_slot = a0 * one_minus + a1 * alpha;
+                } else {
+                    let mut acc = 0.0_f32;
+                    let mut wsum = 0.0_f32;
+                    for t in 0..nt {
+                        let idx = first + (t as i64);
+                        if idx >= 0 && idx < in_f_i64 {
+                            let w = row0[t] * one_minus + row1[t] * alpha;
+                            acc += src[idx as usize] * w;
+                            wsum += w;
+                        }
+                    }
+                    if wsum.abs() > 1e-6 {
+                        *out_slot = acc / wsum;
+                    }
+                }
+            }
+        }
+        Ok(dst)
+    }
+}
+
+/// Fast single-precision polyphase resampling for interleaved `f32` audio.
+///
+/// Preserves `in_rate == out_rate` as a direct clone and caches filter tables across calls.
+pub fn resample_interleaved_f32(
+    input: &[f32],
+    channels: usize,
+    in_rate: u32,
+    out_rate: u32,
+) -> Result<Vec<f32>> {
+    if channels == 0 {
+        return Err(CoreError::InvalidInput(
+            "channel count must be >= 1".to_string(),
+        ));
+    }
+    if in_rate == out_rate || input.is_empty() {
+        return Ok(input.to_vec());
+    }
+    let in_frames = input.len() / channels;
+    let ratio = f64::from(out_rate) / f64::from(in_rate);
+    let out_frames = ((in_frames as f64) * ratio).round() as usize;
+    let out_samples = out_frames.checked_mul(channels).ok_or_else(|| {
+        CoreError::LimitExceeded("f32 resample sample count overflow".to_string())
+    })?;
+    if out_samples > MAX_BUFFER_SAMPLES {
+        return Err(CoreError::LimitExceeded(format!(
+            "resampled output {out_samples} samples exceeds limit {MAX_BUFFER_SAMPLES}"
+        )));
+    }
+
+    let resampler = FastPolyphaseF32::get_or_build(in_rate, out_rate)?;
+    if channels == 1 {
+        return resampler.process_mono(input, out_frames);
+    }
+
+    let mut out = Vec::new();
+    out.try_reserve_exact(out_samples)
+        .map_err(|e| CoreError::LimitExceeded(format!("f32 resample out alloc failed: {e}")))?;
+    out.resize(out_samples, 0.0_f32);
+
+    let mut plane = Vec::new();
+    plane
+        .try_reserve_exact(in_frames)
+        .map_err(|e| CoreError::LimitExceeded(format!("f32 resample plane alloc failed: {e}")))?;
+    plane.resize(in_frames, 0.0_f32);
+
+    for c in 0..channels {
+        for (f, dst) in plane.iter_mut().enumerate() {
+            *dst = input[f * channels + c];
+        }
+        let resampled_ch = resampler.process_mono(&plane, out_frames)?;
+        for (f, &v) in resampled_ch.iter().enumerate() {
+            out[f * channels + c] = v;
+        }
+    }
+    Ok(out)
 }
 
 pub struct RateEffect {

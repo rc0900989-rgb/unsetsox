@@ -19,10 +19,10 @@ use pyo3::types::{PyAny, PyByteArray, PyBytes, PyDict, PyList, PyTuple};
 
 use unsetsox_core::{
     audit_buffer, audit_file, build_effect, decode_bytes, decode_bytes_slice, decode_file,
-    decode_file_slice, encode_bytes, encode_file, extract_segments, inspect_bytes, inspect_file,
-    measure_loudness, split_silence, AudioAuditReport, AudioBuffer, AudioFormat, AudioMetadata,
-    AuditThresholds, CoreError, EffectChain, FileFormat, FileFormatOptions, SilenceSegment,
-    SplitSilenceConfig,
+    decode_file_slice, decode_wav_slice_f32, encode_bytes, encode_file, extract_segments,
+    inspect_bytes, inspect_file, measure_loudness, resample_interleaved_f32, split_silence,
+    AudioAuditReport, AudioBuffer, AudioFormat, AudioMetadata, AuditThresholds, CoreError,
+    EffectChain, FileFormat, FileFormatOptions, SilenceSegment, SplitSilenceConfig,
 };
 
 const KNOWN_EFFECTS: &[&str] = &[
@@ -310,6 +310,51 @@ fn bytes_to_numpy<'py>(
         flat.call_method1("reshape", (shape,))
     } else {
         let shape = PyTuple::new(py, [frames, channels as usize])?;
+        flat.call_method1("reshape", (shape,))
+    }
+}
+
+/// Writes `f32` samples directly into a Python `bytearray` with zero intermediate `Vec<u8>`
+/// allocation, returning a writable C-contiguous NumPy `ndarray`.
+fn f32_slice_to_numpy<'py>(
+    py: Python<'py>,
+    samples: &[f32],
+    frames: usize,
+    channels: u32,
+    channels_first: bool,
+) -> PyResult<Bound<'py, PyAny>> {
+    let np = import_numpy(py)?;
+    let ch = channels as usize;
+    let byte_len = samples.len().saturating_mul(4);
+    let py_buf = PyByteArray::new_with(py, byte_len, |dst: &mut [u8]| -> PyResult<()> {
+        if !channels_first || ch <= 1 {
+            for (chunk, &s) in dst.chunks_exact_mut(4).zip(samples.iter()) {
+                chunk.copy_from_slice(&s.to_le_bytes());
+            }
+        } else {
+            let mut pos = 0usize;
+            for c in 0..ch {
+                for f in 0..frames {
+                    let bytes = samples[f * ch + c].to_le_bytes();
+                    dst[pos..pos + 4].copy_from_slice(&bytes);
+                    pos += 4;
+                }
+            }
+        }
+        Ok(())
+    })?;
+    let kwargs = PyDict::new(py);
+    kwargs.set_item("dtype", "<f4")?;
+    let flat = np.call_method("frombuffer", (py_buf,), Some(&kwargs))?;
+
+    if channels == 1 && !channels_first {
+        let shape = PyTuple::new(py, [frames])?;
+        flat.call_method1("reshape", (shape,))
+    } else if channels_first {
+        let shape = PyTuple::new(py, [ch, frames])?;
+        flat.call_method1("reshape", (shape,))
+    } else {
+        let shape = PyTuple::new(py, [frames, ch])?;
         flat.call_method1("reshape", (shape,))
     }
 }
@@ -634,6 +679,50 @@ fn load<'py>(
 ) -> PyResult<(Bound<'py, PyAny>, u32)> {
     let dt = ArrayDtype::parse(dtype)?;
     let _ = import_numpy(py)?;
+
+    // Fast path for float32 WAV/RF64 loads without custom SoX effects: direct single-read
+    // WAV->f32 decode, optional fused mono downmix, cached SIMD polyphase f32 resampling,
+    // and direct write into Python bytearray (zero f64 or Vec<u8> intermediates).
+    if matches!(dt, ArrayDtype::Float32) && effects.is_none() {
+        let fast = py
+            .allow_threads(
+                || -> std::result::Result<Option<(Vec<f32>, usize, AudioFormat)>, CoreError> {
+                    let Some((mut fmt, mut samples)) = decode_wav_slice_f32(
+                        Path::new(path),
+                        &FileFormatOptions::default(),
+                        offset,
+                        duration,
+                        mono,
+                    )?
+                    else {
+                        return Ok(None);
+                    };
+                    if let Some(target_sr) = sr {
+                        if target_sr != fmt.sample_rate {
+                            samples = resample_interleaved_f32(
+                                &samples,
+                                fmt.channels as usize,
+                                fmt.sample_rate,
+                                target_sr,
+                            )?;
+                            fmt.sample_rate = target_sr;
+                        }
+                    }
+                    let frames = if fmt.channels > 0 {
+                        samples.len() / (fmt.channels as usize)
+                    } else {
+                        0
+                    };
+                    Ok(Some((samples, frames, fmt)))
+                },
+            )
+            .map_err(core_err_to_py)?;
+
+        if let Some((samples, frames, fmt)) = fast {
+            let arr = f32_slice_to_numpy(py, &samples, frames, fmt.channels, channels_first)?;
+            return Ok((arr, fmt.sample_rate));
+        }
+    }
 
     let (raw, frames, fmt) = py
         .allow_threads(

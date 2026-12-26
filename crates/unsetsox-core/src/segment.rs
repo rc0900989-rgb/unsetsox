@@ -1,13 +1,18 @@
 //! Exact time/frame slicing and automatic silence-based segmentation (`split_silence`)
 //! for AI datasets, speech preprocessing, and sample-pack chopping.
 
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
 use crate::codec::{decode_bytes, decode_file, resolve_input_format};
 use crate::error::{CoreError, Result};
-use crate::format::{AudioMetadata, FileFormat, FileFormatOptions, MAX_BUFFER_SAMPLES};
+use crate::format::{
+    AudioFormat, AudioMetadata, Encoding, FileFormat, FileFormatOptions, MAX_BUFFER_SAMPLES,
+};
 use crate::pipeline::AudioBuffer;
 use crate::stream::{WavStreamReader, STREAM_CHUNK_FRAMES};
+use crate::wav::parse_wav_layout;
 
 /// Configuration for RMS-windowed silence segmentation.
 #[derive(Debug, Clone, PartialEq)]
@@ -175,6 +180,195 @@ pub fn decode_file_slice(
     let max_frames = duration_secs.map(|d| (d * sr).round() as usize);
     let sliced = buf.slice_frames(start_frame, max_frames)?;
     Ok((meta, sliced))
+}
+
+/// Fast-path O(1) WAV/RF64 slice decoder producing `f32` samples directly with optional fused
+/// mono downmixing and a single `read_exact` call (zero intermediate `f64` allocation).
+///
+/// Returns `Ok(None)` for non-WAV files or unsupported encodings so callers can fall back to
+/// [`decode_file_slice`].
+pub fn decode_wav_slice_f32(
+    path: &Path,
+    opts: &FileFormatOptions,
+    offset_secs: f64,
+    duration_secs: Option<f64>,
+    mono: bool,
+) -> Result<Option<(AudioFormat, Vec<f32>)>> {
+    validate_slice_params(offset_secs, duration_secs)?;
+    if resolve_input_format(path, opts)? != FileFormat::Wav {
+        return Ok(None);
+    }
+
+    let mut file = File::open(path)?;
+    let layout = parse_wav_layout(&mut file)?;
+    let enc = layout.fmt.encoding;
+    let bps = layout.fmt.bits_per_sample;
+    let supported = matches!(
+        (enc, bps),
+        (Encoding::UnsignedInteger, 8)
+            | (Encoding::SignedInteger, 16 | 24 | 32)
+            | (Encoding::FloatingPoint, 32 | 64)
+    );
+    let frame_bytes = usize::from(layout.fmt.block_align);
+    let ch = usize::try_from(layout.fmt.channels)
+        .map_err(|_| CoreError::LimitExceeded("channel count overflow".to_string()))?;
+    if !supported || frame_bytes == 0 || ch == 0 {
+        return Ok(None);
+    }
+
+    let sr = f64::from(layout.fmt.sample_rate);
+    let total_frames = layout.data_bytes / (frame_bytes as u64);
+    let start_frame = ((offset_secs * sr).round() as u64).min(total_frames);
+    let avail_frames = total_frames.saturating_sub(start_frame);
+
+    let frames_u64 = match duration_secs {
+        Some(dur) => ((dur * sr).round() as u64).min(avail_frames),
+        None => avail_frames,
+    };
+    let frames = usize::try_from(frames_u64).map_err(|_| {
+        CoreError::LimitExceeded("requested slice exceeds addressable frames".to_string())
+    })?;
+
+    let out_ch = if mono && ch > 1 { 1 } else { ch };
+    let out_samples = frames
+        .checked_mul(out_ch)
+        .ok_or_else(|| CoreError::LimitExceeded("slice sample count overflow".to_string()))?;
+    if out_samples > MAX_BUFFER_SAMPLES {
+        return Err(CoreError::LimitExceeded(format!(
+            "requested slice {out_samples} samples exceeds limit {MAX_BUFFER_SAMPLES}"
+        )));
+    }
+
+    let out_fmt = AudioFormat {
+        sample_rate: layout.fmt.sample_rate,
+        channels: out_ch as u32,
+    };
+    if frames == 0 {
+        return Ok(Some((out_fmt, Vec::new())));
+    }
+
+    let seek_offset = layout
+        .data_offset
+        .checked_add(start_frame.saturating_mul(frame_bytes as u64))
+        .ok_or_else(|| CoreError::LimitExceeded("WAV seek offset overflow".to_string()))?;
+    file.seek(SeekFrom::Start(seek_offset))?;
+
+    let bytes_to_read = frames
+        .checked_mul(frame_bytes)
+        .ok_or_else(|| CoreError::LimitExceeded("WAV read byte count overflow".to_string()))?;
+    let mut raw = Vec::new();
+    raw.try_reserve_exact(bytes_to_read)
+        .map_err(|e| CoreError::LimitExceeded(format!("WAV raw alloc failed: {e}")))?;
+    raw.resize(bytes_to_read, 0u8);
+    file.read_exact(&mut raw)?;
+
+    let mut out = Vec::new();
+    out.try_reserve_exact(out_samples)
+        .map_err(|e| CoreError::LimitExceeded(format!("WAV f32 alloc failed: {e}")))?;
+    out.resize(out_samples, 0.0_f32);
+
+    const INV_U8: f32 = 1.0 / 128.0;
+    const INV_I16: f32 = 1.0 / 32_768.0;
+    const INV_I16_HALF: f32 = 0.5 / 32_768.0;
+    const INV_I24: f32 = 1.0 / 8_388_608.0;
+    const INV_I24_HALF: f32 = 0.5 / 8_388_608.0;
+    const INV_I32: f32 = 1.0 / 2_147_483_648.0;
+
+    if mono && ch == 2 {
+        match (enc, bps) {
+            (Encoding::SignedInteger, 16) => {
+                for (dst, c) in out.iter_mut().zip(raw.chunks_exact(4)) {
+                    let l = f32::from(i16::from_le_bytes([c[0], c[1]]));
+                    let r = f32::from(i16::from_le_bytes([c[2], c[3]]));
+                    *dst = (l + r) * INV_I16_HALF;
+                }
+                return Ok(Some((out_fmt, out)));
+            }
+            (Encoding::SignedInteger, 24) => {
+                for (dst, c) in out.iter_mut().zip(raw.chunks_exact(6)) {
+                    let l = ((i32::from(c[2]) << 24)
+                        | (i32::from(c[1]) << 16)
+                        | (i32::from(c[0]) << 8))
+                        >> 8;
+                    let r = ((i32::from(c[5]) << 24)
+                        | (i32::from(c[4]) << 16)
+                        | (i32::from(c[3]) << 8))
+                        >> 8;
+                    *dst = (l as f32 + r as f32) * INV_I24_HALF;
+                }
+                return Ok(Some((out_fmt, out)));
+            }
+            (Encoding::FloatingPoint, 32) => {
+                for (dst, c) in out.iter_mut().zip(raw.chunks_exact(8)) {
+                    let l = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+                    let r = f32::from_le_bytes([c[4], c[5], c[6], c[7]]);
+                    *dst = (l + r) * 0.5;
+                }
+                return Ok(Some((out_fmt, out)));
+            }
+            _ => {}
+        }
+    }
+
+    let decode_all = |dst_buf: &mut [f32]| match (enc, bps) {
+        (Encoding::UnsignedInteger, 8) => {
+            for (d, &b) in dst_buf.iter_mut().zip(raw.iter()) {
+                *d = (f32::from(b) - 128.0) * INV_U8;
+            }
+        }
+        (Encoding::SignedInteger, 16) => {
+            for (d, c) in dst_buf.iter_mut().zip(raw.chunks_exact(2)) {
+                *d = f32::from(i16::from_le_bytes([c[0], c[1]])) * INV_I16;
+            }
+        }
+        (Encoding::SignedInteger, 24) => {
+            for (d, c) in dst_buf.iter_mut().zip(raw.chunks_exact(3)) {
+                let v =
+                    ((i32::from(c[2]) << 24) | (i32::from(c[1]) << 16) | (i32::from(c[0]) << 8))
+                        >> 8;
+                *d = (v as f32) * INV_I24;
+            }
+        }
+        (Encoding::SignedInteger, 32) => {
+            for (d, c) in dst_buf.iter_mut().zip(raw.chunks_exact(4)) {
+                *d = (i32::from_le_bytes([c[0], c[1], c[2], c[3]]) as f32) * INV_I32;
+            }
+        }
+        (Encoding::FloatingPoint, 32) => {
+            for (d, c) in dst_buf.iter_mut().zip(raw.chunks_exact(4)) {
+                *d = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+            }
+        }
+        (Encoding::FloatingPoint, 64) => {
+            for (d, c) in dst_buf.iter_mut().zip(raw.chunks_exact(8)) {
+                *d = f64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]) as f32;
+            }
+        }
+        _ => {}
+    };
+
+    if !mono || ch == 1 {
+        decode_all(&mut out);
+    } else {
+        let total_in_samples = frames
+            .checked_mul(ch)
+            .ok_or_else(|| CoreError::LimitExceeded("WAV sample count overflow".to_string()))?;
+        let mut tmp = Vec::new();
+        tmp.try_reserve_exact(total_in_samples)
+            .map_err(|e| CoreError::LimitExceeded(format!("WAV downmix alloc failed: {e}")))?;
+        tmp.resize(total_in_samples, 0.0_f32);
+        decode_all(&mut tmp);
+        let inv_ch = 1.0_f32 / (ch as f32);
+        for (dst, frame) in out.iter_mut().zip(tmp.chunks_exact(ch)) {
+            let mut sum = 0.0_f32;
+            for &s in frame {
+                sum += s;
+            }
+            *dst = sum * inv_ch;
+        }
+    }
+
+    Ok(Some((out_fmt, out)))
 }
 
 /// Decodes a time-bounded slice `[offset_secs, offset_secs + duration_secs)` from in-memory bytes.
