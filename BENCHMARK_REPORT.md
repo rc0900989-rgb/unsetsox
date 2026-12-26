@@ -22,28 +22,32 @@
 
 ---
 
+![unsetsox vs librosa Python/AI audio benchmarks](docs/benchmark_chart.svg)
+
 ## 2. Live Benchmark Results
 
 All timings are **median wall-clock milliseconds** across 5 repeats (2 repeats for 16-file batch / scaling workloads) after warmup; memory is **Python `tracemalloc` peak allocation (MiB)**.
 
 | Workload | `unsetsox` (Time / Py Mem) | `soundfile` (Time / Py Mem) | `librosa` (Time / Py Mem) | `unsetsox` vs `librosa` |
 | --- | ---: | ---: | ---: | ---: |
-| **Full load** (30s 48k stereo -> `f32`) | **9.5 ms / 11.0 MiB** | 11.4 ms / 11.0 MiB | 10.8 ms / 11.0 MiB | **1.14x faster** (`1.20x` vs `soundfile`) |
-| **Whisper prep** (30s 48k stereo -> 16k mono) | **15.1 ms / 1.8 MiB** | — | 32.9 ms / 22.1 MiB | **2.17x faster, 12.3x less mem** |
-| **O(1) Slice** (5s @ 150s of 55 MiB WAV -> 16k mono) | **1.7 ms / 0.3 MiB** | 2.5 ms* / 1.8 MiB | 7.7 ms / 3.8 MiB | **4.43x faster, 12.7x less mem** |
-| **Silence split** (30s, ~12 bursts -> segments + audio) | **13.3 ms / 9.3 MiB** | — | 35.6 ms / 33.0 MiB | **2.67x faster, 3.5x less mem** |
-| **Batch Whisper prep** (16 x 30s -> 16k mono) | **43.4 ms / 29.3 MiB** | — | 581.0 ms / 49.6 MiB | **13.38x faster, 1.7x less mem** |
-| **E2E Whisper Log-Mel** (30s WAV -> `[80, 3001]`) | **16.8 ms / 0.9 MiB** | — | 57.7 ms / 22.1 MiB | **3.43x faster, 24.5x less mem** |
-| **Mel spectrogram array** (30s 16k -> `[80, 3001]`) | **4.4 ms / 1.8 MiB** | — | 9.4 ms / 6.9 MiB | **2.14x faster, 3.8x less mem** |
+| **Full load WAV** (30s 48k stereo -> `f32`) | **5.0 ms / 11.0 MiB** | 6.6 ms / 11.0 MiB | 6.8 ms / 11.0 MiB | **1.36x faster** (`1.32x` vs `soundfile`) |
+| **Full load FLAC** (30s 48k stereo -> `f32`) | 39.4 ms / 11.0 MiB | 22.7 ms / 11.0 MiB | **20.2 ms / 11.0 MiB** | 0.51x *(pure Rust vs C `libFLAC`)* |
+| **Whisper prep** (30s 48k stereo -> 16k mono) | **9.8 ms / 1.8 MiB** | — | 26.1 ms / 22.1 MiB | **2.66x faster, 12.3x less mem** |
+| **O(1) Slice** (5s @ 150s of 55 MiB WAV -> 16k mono) | **1.7 ms / 0.3 MiB** | 1.4 ms* / 1.8 MiB | 4.8 ms / 3.8 MiB | **2.77x faster, 12.7x less mem** |
+| **Silence split** (30s, ~12 bursts -> segments + audio) | **9.8 ms / 9.3 MiB** | — | 29.7 ms / 33.0 MiB | **3.04x faster, 3.5x less mem** |
+| **Batch Whisper prep** (16 x 30s -> 16k mono) | **42.7 ms / 29.3 MiB** | — | 423.1 ms / 49.6 MiB | **9.91x faster, 1.7x less mem** |
+| **E2E Whisper Log-Mel** (30s WAV -> `[80, 3001]`) | **13.7 ms / 0.9 MiB** | — | 34.7 ms / 22.1 MiB | **2.54x faster, 24.5x less mem** |
+| **Mel spectrogram array** (30s 16k -> `[80, 3001]`) | **3.8 ms / 1.8 MiB** | — | 6.1 ms / 6.9 MiB | **1.60x faster, 3.8x less mem** |
 
 *\*`soundfile` slice reads raw 48 kHz stereo without resampling or downmixing.*
 
-### Concurrency & Numerical Fidelity Verification
+### Concurrency, Cold-Start & Numerical Fidelity Verification
 
 | Metric | Measured Result | Notes |
 | --- | --- | --- |
-| **Python GIL-release scaling** (8 x Whisper-prep, 4 threads) | `130.5 ms` -> `42.6 ms` (**3.06x**) | Verified with `concurrent.futures.ThreadPoolExecutor` |
-| **Native Rust batch loader** (`load_batch`, 16 x 30s) | `43.4 ms` (**13.38x** vs `librosa`) | Lock-free work queue across native OS threads |
+| **Cold-start `import` latency** (fresh Python process) | **`57.9 ms`** | vs `soundfile` `223.2 ms` (**3.9x**) & `librosa` `80.7 ms` (**1.4x**) |
+| **Python GIL-release scaling** (8 x Whisper-prep, 4 threads) | `77.1 ms` -> `37.0 ms` (**2.09x**) | Verified with `concurrent.futures.ThreadPoolExecutor` |
+| **Native Rust batch loader** (`load_batch`, 16 x 30s) | `42.7 ms` (**9.91x** vs `librosa`) | Lock-free work queue across native OS threads |
 | **Resample SNR vs `librosa` (`soxr_hq`)** | **`85.25 dB`** (`r = 1.000000`) | Steady-state 48 kHz -> 16 kHz mono comparison |
 | **Mel Spectrogram vs `librosa`** | **`r = 1.000000`**, max rel err **`1.74e-07`** | Exact Slaney Mel scale, periodic Hann, reflect pad |
 | **Rust Workspace + Python Tests** | **100% Pass** (38 Rust + 9 pytest) | Zero `clippy -D warnings`, zero `unsafe` blocks |

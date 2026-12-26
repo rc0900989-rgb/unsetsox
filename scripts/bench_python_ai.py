@@ -24,6 +24,7 @@ import os
 import platform
 import statistics
 import struct
+import subprocess
 import sys
 import tempfile
 import time
@@ -131,24 +132,35 @@ def run_benchmarks(repeats: int, long_secs: float, threads: int, keep_fixtures: 
 
     try:
         clip_path = tmp_dir / "clip_30s_48k_stereo.wav"
+        clip_flac = tmp_dir / "clip_30s_48k_stereo.flac"
         long_path = tmp_dir / f"long_{int(long_secs)}s_48k_stereo.wav"
 
         print(f"Generating fixtures in {tmp_dir} ...", file=sys.stderr)
         _write_segmented_wav(clip_path, sr=48_000, channels=2, total_secs=30.0)
+        unsetsox.convert(str(clip_path), str(clip_flac))
         _write_long_wav(long_path, sr=48_000, channels=2, total_secs=long_secs)
 
         long_mb = long_path.stat().st_size / (1024.0 * 1024.0)
         mid_offset = long_secs / 2.0
         results: list[dict[str, Any]] = []
 
-        # 1. Full Load (48 kHz stereo -> float32)
-        row1: dict[str, Any] = {"task": "Full load (30s 48k stereo -> f32)"}
+        # 1. Full Load WAV (48 kHz stereo -> float32)
+        row1: dict[str, Any] = {"task": "Full load WAV (30s 48k stereo -> f32)"}
         row1["unsetsox"] = _measure(lambda: unsetsox.load(str(clip_path), dtype="float32"), repeats)
         if sf is not None:
             row1["soundfile"] = _measure(lambda: sf.read(str(clip_path), dtype="float32"), repeats)
         if librosa is not None:
             row1["librosa"] = _measure(lambda: librosa.load(str(clip_path), sr=None, mono=False), repeats)
         results.append(row1)
+
+        # 1b. Full Load FLAC (compressed 30s 48 kHz stereo -> float32)
+        row1b: dict[str, Any] = {"task": "Full load FLAC (30s 48k stereo -> f32)"}
+        row1b["unsetsox"] = _measure(lambda: unsetsox.load(str(clip_flac), dtype="float32"), repeats)
+        if sf is not None:
+            row1b["soundfile"] = _measure(lambda: sf.read(str(clip_flac), dtype="float32"), repeats)
+        if librosa is not None:
+            row1b["librosa"] = _measure(lambda: librosa.load(str(clip_flac), sr=None, mono=False), repeats)
+        results.append(row1b)
 
         # 2. Whisper Prep (48 kHz stereo -> 16 kHz mono f32)
         row2: dict[str, Any] = {"task": "Whisper prep (30s 48k stereo -> 16k mono)"}
@@ -320,6 +332,27 @@ def run_benchmarks(repeats: int, long_secs: float, threads: int, keep_fixtures: 
             scaling["mel_corr_vs_librosa"] = round(mel_corr, 6)
             scaling["mel_max_rel_err"] = mel_max_rel
 
+        # 8. Cold-start import latency (fresh Python subprocesses)
+        def _measure_import(mod: str) -> float:
+            samples_ms: list[float] = []
+            for _ in range(max(3, repeats)):
+                t0 = time.perf_counter()
+                subprocess.run(
+                    [sys.executable, "-c", f"import {mod}"],
+                    check=True,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                samples_ms.append((time.perf_counter() - t0) * 1000.0)
+            return round(statistics.median(samples_ms), 1)
+
+        cold_start: dict[str, float] = {"unsetsox_ms": _measure_import("unsetsox")}
+        if sf is not None:
+            cold_start["soundfile_ms"] = _measure_import("soundfile")
+        if librosa is not None:
+            cold_start["librosa_ms"] = _measure_import("librosa")
+        scaling["cold_start"] = cold_start
+
         env_info = {
             "python": platform.python_version(),
             "os": f"{platform.system()} {platform.release()} ({platform.machine()})",
@@ -389,6 +422,15 @@ def _print_markdown(report: dict[str, Any]) -> None:
             f"Pearson r = `{g['mel_corr_vs_librosa']:.6f}`, "
             f"max rel err = `{g['mel_max_rel_err']:.2e}`"
         )
+    if "cold_start" in g:
+        cs = g["cold_start"]
+        parts = [f"unsetsox = `{cs['unsetsox_ms']:.1f} ms`"]
+        if "soundfile_ms" in cs:
+            parts.append(f"soundfile = `{cs['soundfile_ms']:.1f} ms`")
+        if "librosa_ms" in cs:
+            ratio = cs["librosa_ms"] / cs["unsetsox_ms"] if cs["unsetsox_ms"] > 0 else 0.0
+            parts.append(f"librosa = `{cs['librosa_ms']:.1f} ms` (**{ratio:.1f}x faster**)")
+        print("**Cold-start `import` latency**: " + " | ".join(parts))
 
     if sf is None or librosa is None:
         missing = [name for name, mod in [("soundfile", sf), ("librosa", librosa)] if mod is None]
