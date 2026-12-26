@@ -837,6 +837,526 @@ pub fn mel_spectrogram_f32(
     })
 }
 
+/// Configuration for [`stft_f32`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StftConfig {
+    /// FFT window length (e.g. `400`, `512`, `1024`, `2048`).
+    pub n_fft: usize,
+    /// Stride in samples between consecutive frames (e.g. `160`, `512`).
+    pub hop_length: usize,
+    /// Spectrogram exponent (`1.0` for magnitude `|STFT|`, `2.0` for power `|STFT|^2`).
+    pub power: f32,
+    /// If `true`, reflect-pads the input by `n_fft / 2` on both sides (matching `librosa`).
+    pub center: bool,
+}
+
+impl Default for StftConfig {
+    fn default() -> Self {
+        Self {
+            n_fft: 2048,
+            hop_length: 512,
+            power: 1.0,
+            center: true,
+        }
+    }
+}
+
+/// Output of [`stft_f32`] stored in row-major `[n_bins, n_frames]` layout (`n_bins = n_fft / 2 + 1`).
+#[derive(Debug, Clone)]
+pub struct StftSpectrogram {
+    pub n_bins: usize,
+    pub n_frames: usize,
+    pub data: Vec<f32>,
+}
+
+/// Computes an STFT magnitude or power spectrogram from mono `f32` audio samples.
+///
+/// Reuses the cached mixed-radix real FFT and periodic Hann window, matching `np.abs(librosa.stft(...)) ** power`.
+pub fn stft_f32(samples: &[f32], sample_rate: u32, cfg: &StftConfig) -> Result<StftSpectrogram> {
+    if sample_rate == 0 {
+        return Err(CoreError::InvalidInput(
+            "sample_rate must be > 0".to_string(),
+        ));
+    }
+    let dummy_mel = MelConfig {
+        n_fft: cfg.n_fft,
+        hop_length: cfg.hop_length,
+        n_mels: 1,
+        fmin: 0.0,
+        fmax: None,
+        power: cfg.power,
+        center: cfg.center,
+        htk: false,
+        log_mel: false,
+        top_db: None,
+    };
+    let plan = MelPlan::get_or_build(sample_rate, &dummy_mel)?;
+    let n_bins = plan.n_bins;
+
+    if samples.is_empty() {
+        return Ok(StftSpectrogram {
+            n_bins,
+            n_frames: 0,
+            data: Vec::new(),
+        });
+    }
+
+    let pad = if cfg.center { cfg.n_fft / 2 } else { 0 };
+    let padded_len = samples.len() + 2 * pad;
+    if padded_len < cfg.n_fft {
+        return Ok(StftSpectrogram {
+            n_bins,
+            n_frames: 0,
+            data: Vec::new(),
+        });
+    }
+    let n_frames = (padded_len - cfg.n_fft) / cfg.hop_length + 1;
+    let total = n_frames
+        .checked_mul(n_bins)
+        .ok_or_else(|| CoreError::LimitExceeded("STFT spectrogram size overflow".to_string()))?;
+    let mut frame_major = vec![0.0_f32; total];
+
+    let fft_len = if plan.use_half_real_fft {
+        plan.n_fft / 2
+    } else {
+        plan.n_fft
+    };
+    let workers = if n_frames >= 512 {
+        std::thread::available_parallelism()
+            .map(std::num::NonZeroUsize::get)
+            .unwrap_or(4)
+            .clamp(1, 8)
+    } else {
+        1
+    };
+
+    let process_chunk = |start_frame: usize, out_chunk: &mut [f32]| {
+        let mut in_re = vec![0.0_f32; fft_len];
+        let mut in_im = vec![0.0_f32; fft_len];
+        let mut out_re = vec![0.0_f32; fft_len];
+        let mut out_im = vec![0.0_f32; fft_len];
+        let local_frames = out_chunk.len() / n_bins;
+        for lf in 0..local_frames {
+            let f = start_frame + lf;
+            let frame_start = (f * cfg.hop_length) as isize - (pad as isize);
+            let spec = &mut out_chunk[lf * n_bins..(lf + 1) * n_bins];
+            plan.compute_frame_spectrum(
+                samples,
+                frame_start,
+                cfg.power,
+                &mut in_re,
+                &mut in_im,
+                &mut out_re,
+                &mut out_im,
+                spec,
+            );
+        }
+    };
+
+    if workers == 1 {
+        process_chunk(0, &mut frame_major);
+    } else {
+        let frames_per_worker = n_frames.div_ceil(workers);
+        let chunk_elems = frames_per_worker * n_bins;
+        std::thread::scope(|scope| {
+            for (w_idx, chunk) in frame_major.chunks_mut(chunk_elems).enumerate() {
+                let start_frame = w_idx * frames_per_worker;
+                scope.spawn(move || {
+                    process_chunk(start_frame, chunk);
+                });
+            }
+        });
+    }
+
+    let mut data = vec![0.0_f32; total];
+    for f in 0..n_frames {
+        let row = &frame_major[f * n_bins..(f + 1) * n_bins];
+        for b in 0..n_bins {
+            data[b * n_frames + f] = row[b];
+        }
+    }
+
+    Ok(StftSpectrogram {
+        n_bins,
+        n_frames,
+        data,
+    })
+}
+
+/// Complex STFT output stored in row-major `[n_bins, n_frames]` split real/imaginary planes.
+#[derive(Debug, Clone)]
+pub struct StftComplexSpectrogram {
+    pub n_bins: usize,
+    pub n_frames: usize,
+    pub re: Vec<f32>,
+    pub im: Vec<f32>,
+}
+
+/// Computes a complex-valued STFT (`re`, `im`) from mono `f32` audio samples, matching `librosa.stft`.
+pub fn stft_complex_f32(
+    samples: &[f32],
+    sample_rate: u32,
+    n_fft: usize,
+    hop_length: usize,
+    center: bool,
+) -> Result<StftComplexSpectrogram> {
+    if sample_rate == 0 {
+        return Err(CoreError::InvalidInput(
+            "sample_rate must be > 0".to_string(),
+        ));
+    }
+    let dummy_mel = MelConfig {
+        n_fft,
+        hop_length,
+        n_mels: 1,
+        fmin: 0.0,
+        fmax: None,
+        power: 1.0,
+        center,
+        htk: false,
+        log_mel: false,
+        top_db: None,
+    };
+    let plan = MelPlan::get_or_build(sample_rate, &dummy_mel)?;
+    let n_bins = plan.n_bins;
+
+    if samples.is_empty() {
+        return Ok(StftComplexSpectrogram {
+            n_bins,
+            n_frames: 0,
+            re: Vec::new(),
+            im: Vec::new(),
+        });
+    }
+
+    let pad = if center { n_fft / 2 } else { 0 };
+    let padded_len = samples.len() + 2 * pad;
+    if padded_len < n_fft {
+        return Ok(StftComplexSpectrogram {
+            n_bins,
+            n_frames: 0,
+            re: Vec::new(),
+            im: Vec::new(),
+        });
+    }
+    let n_frames = (padded_len - n_fft) / hop_length + 1;
+    let total = n_frames
+        .checked_mul(n_bins)
+        .ok_or_else(|| CoreError::LimitExceeded("complex STFT size overflow".to_string()))?;
+
+    let mut frame_re = vec![0.0_f32; total];
+    let mut frame_im = vec![0.0_f32; total];
+    let fft_len = if plan.use_half_real_fft {
+        plan.n_fft / 2
+    } else {
+        plan.n_fft
+    };
+
+    let mut in_re = vec![0.0_f32; fft_len];
+    let mut in_im = vec![0.0_f32; fft_len];
+    let mut out_re = vec![0.0_f32; fft_len];
+    let mut out_im = vec![0.0_f32; fft_len];
+    let n = plan.n_fft;
+    let len = samples.len() as isize;
+
+    for f in 0..n_frames {
+        let frame_start = (f * hop_length) as isize - (pad as isize);
+        let dst_re = &mut frame_re[f * n_bins..(f + 1) * n_bins];
+        let dst_im = &mut frame_im[f * n_bins..(f + 1) * n_bins];
+        let inside = frame_start >= 0 && frame_start + (n as isize) <= len;
+
+        if plan.use_half_real_fft {
+            let half = n / 2;
+            if inside {
+                let seg = &samples[frame_start as usize..frame_start as usize + n];
+                for k in 0..half {
+                    let i0 = k * 2;
+                    in_re[k] = seg[i0] * plan.window[i0];
+                    in_im[k] = seg[i0 + 1] * plan.window[i0 + 1];
+                }
+            } else {
+                for k in 0..half {
+                    let i0 = k * 2;
+                    let s0 = MelPlan::reflect_sample(samples, frame_start + i0 as isize);
+                    let s1 = MelPlan::reflect_sample(samples, frame_start + (i0 + 1) as isize);
+                    in_re[k] = s0 * plan.window[i0];
+                    in_im[k] = s1 * plan.window[i0 + 1];
+                }
+            }
+            plan.fft
+                .forward(&mut in_re, &mut in_im, &mut out_re, &mut out_im);
+            let z0r = out_re[0];
+            let z0i = out_im[0];
+            dst_re[0] = z0r + z0i;
+            dst_im[0] = 0.0;
+            dst_re[half] = z0r - z0i;
+            dst_im[half] = 0.0;
+            for k in 1..half {
+                let nk = half - k;
+                let zkr = out_re[k];
+                let zki = out_im[k];
+                let znr = out_re[nk];
+                let zni = out_im[nk];
+                let er = 0.5 * (zkr + znr);
+                let ei = 0.5 * (zki - zni);
+                let or = 0.5 * (zki + zni);
+                let oi = -0.5 * (zkr - znr);
+                let (wr, wi) = plan.real_unpack_tw[k];
+                dst_re[k] = er + (wr * or - wi * oi);
+                dst_im[k] = ei + (wr * oi + wi * or);
+            }
+        } else {
+            if inside {
+                let seg = &samples[frame_start as usize..frame_start as usize + n];
+                for k in 0..n {
+                    in_re[k] = seg[k] * plan.window[k];
+                    in_im[k] = 0.0;
+                }
+            } else {
+                for k in 0..n {
+                    in_re[k] =
+                        MelPlan::reflect_sample(samples, frame_start + k as isize) * plan.window[k];
+                    in_im[k] = 0.0;
+                }
+            }
+            plan.fft
+                .forward(&mut in_re, &mut in_im, &mut out_re, &mut out_im);
+            dst_re.copy_from_slice(&out_re[..n_bins]);
+            dst_im.copy_from_slice(&out_im[..n_bins]);
+        }
+    }
+
+    let mut re = vec![0.0_f32; total];
+    let mut im = vec![0.0_f32; total];
+    for f in 0..n_frames {
+        let r_row = &frame_re[f * n_bins..(f + 1) * n_bins];
+        let i_row = &frame_im[f * n_bins..(f + 1) * n_bins];
+        for b in 0..n_bins {
+            re[b * n_frames + f] = r_row[b];
+            im[b * n_frames + f] = i_row[b];
+        }
+    }
+
+    Ok(StftComplexSpectrogram {
+        n_bins,
+        n_frames,
+        re,
+        im,
+    })
+}
+
+/// Inverse STFT (`istft`) reconstructing a mono `f32` time-domain waveform from a complex
+/// `[n_bins, n_frames]` spectrogram (`n_fft = (n_bins - 1) * 2`) via periodic Hann overlap-add.
+///
+/// Matches `librosa.istft(..., window='hann', center=center, length=length)`.
+pub fn istft_f32(
+    re: &[f32],
+    im: &[f32],
+    n_bins: usize,
+    n_frames: usize,
+    hop_length: usize,
+    center: bool,
+    length: Option<usize>,
+) -> Result<Vec<f32>> {
+    if n_bins < 2 || hop_length == 0 {
+        return Err(CoreError::InvalidInput(
+            "istft requires n_bins >= 2 and hop_length > 0".to_string(),
+        ));
+    }
+    let expected = n_bins
+        .checked_mul(n_frames)
+        .ok_or_else(|| CoreError::LimitExceeded("istft input size overflow".to_string()))?;
+    if re.len() != expected || im.len() != expected {
+        return Err(CoreError::InvalidInput(format!(
+            "istft re/im length mismatch: expected {expected}, got ({}, {})",
+            re.len(),
+            im.len()
+        )));
+    }
+    if n_frames == 0 {
+        return Ok(vec![0.0_f32; length.unwrap_or(0)]);
+    }
+
+    let n_fft = (n_bins - 1) * 2;
+    let fft = MixedRadixFft::new(n_fft);
+    let mut window = vec![0.0_f32; n_fft];
+    for (i, w) in window.iter_mut().enumerate() {
+        *w = (0.5 * (1.0 - (2.0 * PI * (i as f64) / (n_fft as f64)).cos())) as f32;
+    }
+
+    let out_len = n_fft.saturating_add(hop_length.saturating_mul(n_frames - 1));
+    let mut y = vec![0.0_f32; out_len];
+    let mut win_sum = vec![0.0_f32; out_len];
+
+    let mut in_re = vec![0.0_f32; n_fft];
+    let mut in_im = vec![0.0_f32; n_fft];
+    let mut out_re = vec![0.0_f32; n_fft];
+    let mut out_im = vec![0.0_f32; n_fft];
+    let inv_n = 1.0_f32 / (n_fft as f32);
+
+    for f in 0..n_frames {
+        // Conjugate input spectrum: IFFT(X) = conj(FFT(conj(X))) / N.
+        in_re[0] = re[f];
+        in_im[0] = -im[f];
+        in_re[n_bins - 1] = re[(n_bins - 1) * n_frames + f];
+        in_im[n_bins - 1] = -im[(n_bins - 1) * n_frames + f];
+        for b in 1..(n_bins - 1) {
+            let xr = re[b * n_frames + f];
+            let xi = im[b * n_frames + f];
+            in_re[b] = xr;
+            in_im[b] = -xi;
+            in_re[n_fft - b] = xr;
+            in_im[n_fft - b] = xi;
+        }
+        fft.forward(&mut in_re, &mut in_im, &mut out_re, &mut out_im);
+        let pos = f * hop_length;
+        for i in 0..n_fft {
+            let w = window[i];
+            y[pos + i] += out_re[i] * inv_n * w;
+            win_sum[pos + i] += w * w;
+        }
+    }
+
+    for i in 0..out_len {
+        if win_sum[i] > 1e-11_f32 {
+            y[i] /= win_sum[i];
+        }
+    }
+
+    let pad = if center { n_fft / 2 } else { 0 };
+    let mut trimmed = if let Some(target_len) = length {
+        let start = pad.min(y.len());
+        let avail = y.len().saturating_sub(start).min(target_len);
+        let mut res = vec![0.0_f32; target_len];
+        res[..avail].copy_from_slice(&y[start..start + avail]);
+        res
+    } else if center && y.len() > 2 * pad {
+        y[pad..y.len() - pad].to_vec()
+    } else {
+        y
+    };
+    // Ensure deterministic finite output.
+    for v in trimmed.iter_mut() {
+        if !v.is_finite() {
+            *v = 0.0;
+        }
+    }
+    Ok(trimmed)
+}
+
+/// Configuration for [`mfcc_f32`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MfccConfig {
+    /// Number of MFCC coefficients to return (default `20`, matching `librosa.feature.mfcc`).
+    pub n_mfcc: usize,
+    /// FFT window length (default `2048`).
+    pub n_fft: usize,
+    /// Stride in samples between consecutive frames (default `512`).
+    pub hop_length: usize,
+    /// Number of Mel filterbank bands (default `128`).
+    pub n_mels: usize,
+    /// Lowest frequency in Hz (default `0.0`).
+    pub fmin: f64,
+    /// Highest frequency in Hz (`None` defaults to `sample_rate / 2.0`).
+    pub fmax: Option<f64>,
+    /// If `true`, reflect-pads the input by `n_fft / 2` on both sides.
+    pub center: bool,
+    /// If `true`, uses HTK Mel formula; if `false`, uses Slaney formula.
+    pub htk: bool,
+    /// Dynamic range ceiling in dB for log-Mel (default `Some(80.0)`, matching `librosa`).
+    pub top_db: Option<f32>,
+}
+
+impl Default for MfccConfig {
+    fn default() -> Self {
+        Self {
+            n_mfcc: 20,
+            n_fft: 2048,
+            hop_length: 512,
+            n_mels: 128,
+            fmin: 0.0,
+            fmax: None,
+            center: true,
+            htk: false,
+            top_db: Some(80.0),
+        }
+    }
+}
+
+/// Output of [`mfcc_f32`] stored in row-major `[n_mfcc, n_frames]` layout.
+#[derive(Debug, Clone)]
+pub struct MfccOutput {
+    pub n_mfcc: usize,
+    pub n_frames: usize,
+    pub data: Vec<f32>,
+}
+
+/// Computes MFCCs from mono `f32` audio samples using orthonormal Type-II DCT on log-Mel dB.
+///
+/// Matches `librosa.feature.mfcc(y=..., sr=..., n_mfcc=..., dct_type=2, norm='ortho')`.
+pub fn mfcc_f32(samples: &[f32], sample_rate: u32, cfg: &MfccConfig) -> Result<MfccOutput> {
+    if cfg.n_mfcc == 0 || cfg.n_mfcc > cfg.n_mels {
+        return Err(CoreError::InvalidInput(format!(
+            "n_mfcc ({}) must be in 1..=n_mels ({})",
+            cfg.n_mfcc, cfg.n_mels
+        )));
+    }
+    let mel_cfg = MelConfig {
+        n_fft: cfg.n_fft,
+        hop_length: cfg.hop_length,
+        n_mels: cfg.n_mels,
+        fmin: cfg.fmin,
+        fmax: cfg.fmax,
+        power: 2.0,
+        center: cfg.center,
+        htk: cfg.htk,
+        log_mel: true,
+        top_db: cfg.top_db,
+    };
+    let mel = mel_spectrogram_f32(samples, sample_rate, &mel_cfg)?;
+    let n_mels = mel.n_mels;
+    let n_frames = mel.n_frames;
+    let n_mfcc = cfg.n_mfcc;
+    if n_frames == 0 {
+        return Ok(MfccOutput {
+            n_mfcc,
+            n_frames: 0,
+            data: Vec::new(),
+        });
+    }
+
+    // Orthonormal DCT-II basis `[n_mfcc, n_mels]` matching `scipy.fft.dct(..., type=2, norm='ortho')`.
+    let mut dct_basis = vec![0.0_f32; n_mfcc * n_mels];
+    let n_f = n_mels as f64;
+    let scale0 = (1.0 / n_f).sqrt();
+    let scale_k = (2.0 / n_f).sqrt();
+    for k in 0..n_mfcc {
+        let s = if k == 0 { scale0 } else { scale_k };
+        for n in 0..n_mels {
+            let angle = PI * (k as f64) * ((n as f64) + 0.5) / n_f;
+            dct_basis[k * n_mels + n] = (s * angle.cos()) as f32;
+        }
+    }
+
+    let mut data = vec![0.0_f32; n_mfcc * n_frames];
+    for k in 0..n_mfcc {
+        let basis_row = &dct_basis[k * n_mels..(k + 1) * n_mels];
+        let out_row = &mut data[k * n_frames..(k + 1) * n_frames];
+        for (m, &w) in basis_row.iter().enumerate() {
+            let mel_row = &mel.data[m * n_frames..(m + 1) * n_frames];
+            for (dst, &mv) in out_row.iter_mut().zip(mel_row.iter()) {
+                *dst += w * mv;
+            }
+        }
+    }
+
+    Ok(MfccOutput {
+        n_mfcc,
+        n_frames,
+        data,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -874,6 +1394,94 @@ mod tests {
                 (24..=32).contains(&peak_band),
                 "unexpected peak band {peak_band}"
             );
+        }
+    }
+
+    #[test]
+    fn stft_and_mfcc_detect_1khz_tone() {
+        let sr = 16_000_u32;
+        let samples: Vec<f32> = (0..sr)
+            .map(|i| (2.0 * PI * 1000.0 * (i as f64) / f64::from(sr)).sin() as f32)
+            .collect();
+
+        let stft_cfg = StftConfig {
+            n_fft: 512,
+            hop_length: 160,
+            power: 1.0,
+            center: true,
+        };
+        let stft = stft_f32(&samples, sr, &stft_cfg).ok();
+        assert!(stft.is_some());
+        if let Some(s) = stft {
+            assert_eq!(s.n_bins, 257);
+            assert_eq!(s.n_frames, 101);
+            // 1000 Hz at sr=16000, n_fft=512 -> bin = 1000 * 512 / 16000 = 32
+            let mut peak_bin = 0usize;
+            let mut peak_val = f32::NEG_INFINITY;
+            for b in 0..s.n_bins {
+                let v = s.data[b * s.n_frames + 50];
+                if v > peak_val {
+                    peak_val = v;
+                    peak_bin = b;
+                }
+            }
+            assert_eq!(peak_bin, 32);
+        }
+
+        let mfcc_cfg = MfccConfig {
+            n_mfcc: 13,
+            n_fft: 400,
+            hop_length: 160,
+            n_mels: 80,
+            ..Default::default()
+        };
+        let mfcc = mfcc_f32(&samples, sr, &mfcc_cfg).ok();
+        assert!(mfcc.is_some());
+        if let Some(m) = mfcc {
+            assert_eq!(m.n_mfcc, 13);
+            assert_eq!(m.n_frames, 101);
+            assert!(m.data.iter().all(|v| v.is_finite()));
+        }
+    }
+
+    #[test]
+    fn stft_complex_and_istft_roundtrip_is_exact() {
+        let sr = 16_000_u32;
+        let samples: Vec<f32> = (0..4096)
+            .map(|i| {
+                let t = (i as f64) / f64::from(sr);
+                (0.5 * (2.0 * PI * 440.0 * t).sin() + 0.25 * (2.0 * PI * 1200.0 * t).cos()) as f32
+            })
+            .collect();
+
+        for (n_fft, hop) in [(512usize, 128usize), (400usize, 160usize)] {
+            let stft = stft_complex_f32(&samples, sr, n_fft, hop, true).ok();
+            assert!(stft.is_some());
+            if let Some(s) = stft {
+                let rec = istft_f32(
+                    &s.re,
+                    &s.im,
+                    s.n_bins,
+                    s.n_frames,
+                    hop,
+                    true,
+                    Some(samples.len()),
+                )
+                .ok();
+                assert!(rec.is_some());
+                if let Some(r) = rec {
+                    assert_eq!(r.len(), samples.len());
+                    let mut sig_p = 0.0_f64;
+                    let mut err_p = 0.0_f64;
+                    for (&a, &b) in samples.iter().zip(r.iter()) {
+                        sig_p += f64::from(a) * f64::from(a);
+                        let d = f64::from(a - b);
+                        err_p += d * d;
+                    }
+                    let snr = 10.0 * (sig_p / err_p.max(1e-24)).log10();
+                    assert!(snr > 100.0, "istft SNR too low for n_fft={n_fft}: {snr} dB");
+                }
+            }
         }
     }
 }

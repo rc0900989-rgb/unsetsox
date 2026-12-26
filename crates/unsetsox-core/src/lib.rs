@@ -45,9 +45,14 @@ pub use combine::{combine_buffers, CombineMode};
 pub use dsp::resample_interleaved_f32;
 pub use effect::{build_effect, Effect, EffectChain};
 pub use error::{CoreError, Result};
+pub use flac::{decode_flac_slice_f32, FlacStreamDecoder};
 pub use format::{AudioFormat, AudioMetadata, Encoding, Endianness, FileFormat, FileFormatOptions};
 pub use loudnorm::{measure_loudness, LoudnessReport, LoudnormEffect};
-pub use mel::{mel_spectrogram_f32, MelConfig, MelSpectrogram};
+pub use mel::{
+    istft_f32, mel_spectrogram_f32, mfcc_f32, stft_complex_f32, stft_f32, MelConfig,
+    MelSpectrogram, MfccConfig, MfccOutput, StftComplexSpectrogram, StftConfig, StftSpectrogram,
+};
+pub use mp3_ogg::SymphoniaStreamDecoder;
 pub use pipeline::AudioBuffer;
 pub use pro_effects::{CompandEffect, DcshiftEffect, DitherEffect};
 pub use segment::{
@@ -57,7 +62,8 @@ pub use segment::{
 };
 pub use spectrogram::{encode_png_rgb, fft_radix2, SpectrogramEffect};
 pub use stream::{
-    try_stream_wav_to_wav, StreamChain, WavStreamReader, WavStreamWriter, STREAM_CHUNK_FRAMES,
+    try_stream_wav_to_wav, AudioChunkReader, StreamChain, WavStreamReader, WavStreamWriter,
+    STREAM_CHUNK_FRAMES,
 };
 pub use time_effects::{PitchEffect, ReverseEffect, SpeedEffect, TempoEffect, VolEffect};
 pub use wav::{encode_wav_rf64, inspect_wav};

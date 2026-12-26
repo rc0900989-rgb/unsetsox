@@ -47,6 +47,16 @@ try:
 except ImportError:
     librosa = None
 
+try:
+    import pedalboard.io as pb_io  # type: ignore[import-untyped]
+except ImportError:
+    pb_io = None
+
+try:
+    from torchcodec.decoders import AudioDecoder as TorchCodecAudioDecoder  # type: ignore[import-untyped]
+except ImportError:
+    TorchCodecAudioDecoder = None
+
 
 def _write_segmented_wav(path: Path, sr: int = 48_000, channels: int = 2, total_secs: float = 30.0) -> None:
     """Synthesizes deterministic speech-like bursts separated by 0.5 s silence gaps."""
@@ -144,6 +154,14 @@ def run_benchmarks(repeats: int, long_secs: float, threads: int, keep_fixtures: 
         mid_offset = long_secs / 2.0
         results: list[dict[str, Any]] = []
 
+        def _pb_read(p: Path) -> Any:
+            with pb_io.AudioFile(str(p)) as f:
+                return f.read(f.frames)
+
+        def _tc_read(p: Path) -> Any:
+            dec = TorchCodecAudioDecoder(str(p))
+            return dec.get_all_samples().data
+
         # 1. Full Load WAV (48 kHz stereo -> float32)
         row1: dict[str, Any] = {"task": "Full load WAV (30s 48k stereo -> f32)"}
         row1["unsetsox"] = _measure(lambda: unsetsox.load(str(clip_path), dtype="float32"), repeats)
@@ -151,6 +169,10 @@ def run_benchmarks(repeats: int, long_secs: float, threads: int, keep_fixtures: 
             row1["soundfile"] = _measure(lambda: sf.read(str(clip_path), dtype="float32"), repeats)
         if librosa is not None:
             row1["librosa"] = _measure(lambda: librosa.load(str(clip_path), sr=None, mono=False), repeats)
+        if pb_io is not None:
+            row1["pedalboard"] = _measure(lambda: _pb_read(clip_path), repeats)
+        if TorchCodecAudioDecoder is not None:
+            row1["torchcodec"] = _measure(lambda: _tc_read(clip_path), repeats)
         results.append(row1)
 
         # 1b. Full Load FLAC (compressed 30s 48 kHz stereo -> float32)
@@ -160,6 +182,10 @@ def run_benchmarks(repeats: int, long_secs: float, threads: int, keep_fixtures: 
             row1b["soundfile"] = _measure(lambda: sf.read(str(clip_flac), dtype="float32"), repeats)
         if librosa is not None:
             row1b["librosa"] = _measure(lambda: librosa.load(str(clip_flac), sr=None, mono=False), repeats)
+        if pb_io is not None:
+            row1b["pedalboard"] = _measure(lambda: _pb_read(clip_flac), repeats)
+        if TorchCodecAudioDecoder is not None:
+            row1b["torchcodec"] = _measure(lambda: _tc_read(clip_flac), repeats)
         results.append(row1b)
 
         # 2. Whisper Prep (48 kHz stereo -> 16 kHz mono f32)
@@ -167,6 +193,12 @@ def run_benchmarks(repeats: int, long_secs: float, threads: int, keep_fixtures: 
         row2["unsetsox"] = _measure(
             lambda: unsetsox.load(str(clip_path), sr=16_000, mono=True, dtype="float32"), repeats
         )
+        if pb_io is not None:
+            def _pb_whisper(p: Path) -> Any:
+                with pb_io.AudioFile(str(p)).resampled_to(16_000) as f:
+                    arr = f.read(f.frames)
+                    return arr.mean(axis=0)
+            row2["pedalboard"] = _measure(lambda: _pb_whisper(clip_path), repeats)
         if librosa is not None:
             row2["librosa"] = _measure(
                 lambda: librosa.load(str(clip_path), sr=16_000, mono=True), repeats
@@ -190,6 +222,12 @@ def run_benchmarks(repeats: int, long_secs: float, threads: int, keep_fixtures: 
                 lambda: sf.read(str(long_path), start=start_frame, frames=n_frames, dtype="float32"),
                 repeats,
             )
+        if pb_io is not None:
+            def _pb_slice() -> Any:
+                with pb_io.AudioFile(str(long_path)).resampled_to(16_000) as f:
+                    f.seek(int(round(mid_offset * 16_000)))
+                    return f.read(int(round(5.0 * 16_000))).mean(axis=0)
+            row3["pedalboard"] = _measure(_pb_slice, repeats)
         if librosa is not None:
             row3["librosa"] = _measure(
                 lambda: librosa.load(
@@ -227,6 +265,14 @@ def run_benchmarks(repeats: int, long_secs: float, threads: int, keep_fixtures: 
             lambda: unsetsox.load_batch(batch_paths, sr=16_000, mono=True, dtype="float32"),
             max(2, repeats // 2),
         )
+        if pb_io is not None:
+            def _pb_batch() -> list[Any]:
+                out = []
+                for p in batch_paths:
+                    with pb_io.AudioFile(p).resampled_to(16_000) as f:
+                        out.append(f.read(f.frames).mean(axis=0))
+                return out
+            row5["pedalboard"] = _measure(_pb_batch, max(2, repeats // 2))
         if librosa is not None:
             row5["librosa"] = _measure(
                 lambda: [librosa.load(p, sr=16_000, mono=True) for p in batch_paths],
@@ -277,7 +323,55 @@ def run_benchmarks(repeats: int, long_secs: float, threads: int, keep_fixtures: 
             )
         results.append(row7)
 
-        # 6. Multi-threaded GIL-release scaling + Audio Quality SNR check
+        # 8. Padded Batch Loader (16 x 30s WAV -> padded [16, 480000] f32 + lengths)
+        row8: dict[str, Any] = {"task": "Padded batch Whisper (16 x 30s -> [16, 480000])"}
+        row8["unsetsox"] = _measure(
+            lambda: unsetsox.load_batch(batch_paths, sr=16_000, mono=True, pad=True, dtype="float32"),
+            max(2, repeats // 2),
+        )
+        results.append(row8)
+
+        # 9. STFT magnitude from in-memory 30s 16k array
+        row9: dict[str, Any] = {"task": "STFT magnitude array (30s 16k, n_fft=512)"}
+        row9["unsetsox"] = _measure(
+            lambda: unsetsox.stft_array(y16_ref, 16_000, n_fft=512, hop_length=160, power=1.0),
+            repeats,
+        )
+        if librosa is not None:
+            row9["librosa"] = _measure(
+                lambda: np.abs(librosa.stft(y16_ref, n_fft=512, hop_length=160)),
+                repeats,
+            )
+        results.append(row9)
+
+        # 10. MFCC from in-memory 30s 16k array
+        row10: dict[str, Any] = {"task": "MFCC array (30s 16k, 20 coeffs)"}
+        row10["unsetsox"] = _measure(
+            lambda: unsetsox.mfcc_array(y16_ref, 16_000, n_mfcc=20, n_fft=400, hop_length=160, n_mels=80),
+            repeats,
+        )
+        if librosa is not None:
+            row10["librosa"] = _measure(
+                lambda: librosa.feature.mfcc(y=y16_ref, sr=16_000, n_mfcc=20, n_fft=400, hop_length=160, n_mels=80),
+                repeats,
+            )
+        results.append(row10)
+
+        # 11. Constant-memory streaming over long WAV (65536-frame chunks -> 16k mono)
+        def _stream_long() -> int:
+            total = 0
+            with unsetsox.iter_chunks(str(long_path), chunk_frames=65536, sr=16_000, mono=True) as r:
+                for ch, _ in r:
+                    total += ch.shape[0]
+            return total
+
+        row11: dict[str, Any] = {
+            "task": f"Stream chunks ({long_mb:.0f} MiB WAV -> 16k mono, 65k-frame chunks)"
+        }
+        row11["unsetsox"] = _measure(_stream_long, max(2, repeats // 2))
+        results.append(row11)
+
+        # 12. Multi-threaded GIL-release scaling + Audio Quality SNR check
         n_jobs = threads * 2
 
         def _serial_batch() -> None:
@@ -349,16 +443,20 @@ def run_benchmarks(repeats: int, long_secs: float, threads: int, keep_fixtures: 
         cold_start: dict[str, float] = {"unsetsox_ms": _measure_import("unsetsox")}
         if sf is not None:
             cold_start["soundfile_ms"] = _measure_import("soundfile")
+        if pb_io is not None:
+            cold_start["pedalboard_ms"] = _measure_import("pedalboard")
         if librosa is not None:
             cold_start["librosa_ms"] = _measure_import("librosa")
         scaling["cold_start"] = cold_start
 
+        pb_mod = sys.modules.get("pedalboard")
         env_info = {
             "python": platform.python_version(),
             "os": f"{platform.system()} {platform.release()} ({platform.machine()})",
             "cpu_count": os.cpu_count(),
             "numpy": getattr(np, "__version__", "unknown"),
             "soundfile": getattr(sf, "__version__", None) if sf is not None else None,
+            "pedalboard": getattr(pb_mod, "__version__", None) if pb_mod is not None else None,
             "librosa": getattr(librosa, "__version__", None) if librosa is not None else None,
             "repeats": repeats,
             "long_wav_secs": long_secs,
@@ -377,15 +475,23 @@ def _print_markdown(report: dict[str, Any]) -> None:
     print(
         f"- Python {env['python']} | {env['os']} | {env['cpu_count']} logical CPUs | "
         f"numpy {env['numpy']} | soundfile {env['soundfile'] or 'not installed'} | "
+        f"pedalboard {env.get('pedalboard') or 'not installed'} | "
         f"librosa {env['librosa'] or 'not installed'} | repeats={env['repeats']}"
     )
     print()
-    print("| Task | unsetsox (ms / MiB) | soundfile (ms / MiB) | librosa (ms / MiB) | vs librosa |")
-    print("| --- | ---: | ---: | ---: | ---: |")
+    print("| Task | unsetsox (ms / MiB) | pedalboard (ms / MiB) | soundfile (ms / MiB) | librosa (ms / MiB) | vs pedalboard |")
+    print("| --- | ---: | ---: | ---: | ---: | ---: |")
 
     for row in report["benchmarks"]:
         u = row["unsetsox"]
         u_str = f"{u['median_ms']:.1f} ms / {u['peak_py_mib']:.1f} MiB"
+
+        pb_entry = row.get("pedalboard")
+        pb_str = (
+            f"{pb_entry['median_ms']:.1f} ms / {pb_entry['peak_py_mib']:.1f} MiB"
+            if pb_entry
+            else "—"
+        )
 
         sf_entry = row.get("soundfile") or row.get("soundfile (no resample)")
         sf_str = (
@@ -400,8 +506,8 @@ def _print_markdown(report: dict[str, Any]) -> None:
             if lib_entry
             else "—"
         )
-        speedup = _fmt_ratio(u["median_ms"], lib_entry["median_ms"] if lib_entry else None)
-        print(f"| {row['task']} | {u_str} | {sf_str} | {lib_str} | {speedup} |")
+        vs_pb = _fmt_ratio(u["median_ms"], pb_entry["median_ms"] if pb_entry else None)
+        print(f"| {row['task']} | {u_str} | {pb_str} | {sf_str} | {lib_str} | {vs_pb} |")
 
     g = report["gil_scaling"]
     print()
@@ -425,6 +531,9 @@ def _print_markdown(report: dict[str, Any]) -> None:
     if "cold_start" in g:
         cs = g["cold_start"]
         parts = [f"unsetsox = `{cs['unsetsox_ms']:.1f} ms`"]
+        if "pedalboard_ms" in cs:
+            ratio = cs["pedalboard_ms"] / cs["unsetsox_ms"] if cs["unsetsox_ms"] > 0 else 0.0
+            parts.append(f"pedalboard = `{cs['pedalboard_ms']:.1f} ms` (**{ratio:.1f}x faster**)")
         if "soundfile_ms" in cs:
             parts.append(f"soundfile = `{cs['soundfile_ms']:.1f} ms`")
         if "librosa_ms" in cs:

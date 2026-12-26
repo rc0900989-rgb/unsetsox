@@ -197,6 +197,10 @@ jobs:
             target: x86_64
             manylinux: auto
             deployment_target: ""
+          - os: ubuntu-24.04-arm
+            target: aarch64
+            manylinux: auto
+            deployment_target: ""
           - os: windows-latest
             target: x64
             manylinux: ""

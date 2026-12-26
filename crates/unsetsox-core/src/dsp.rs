@@ -939,6 +939,18 @@ impl PolyphaseResampler {
     /// Resamples interleaved `src` into pre-allocated interleaved `dst` with
     /// **zero heap allocations**.
     pub fn process_into(&self, src: &[f64], ch: usize, dst: &mut [f64]) -> Result<()> {
+        self.process_range_into(src, ch, 0, dst)
+    }
+
+    /// Resamples output frame range `start_of .. start_of + (dst.len() / ch)` into `dst`
+    /// with **zero heap allocations** (enables lock-free parallel chunking in `RateEffect`).
+    pub fn process_range_into(
+        &self,
+        src: &[f64],
+        ch: usize,
+        start_of: usize,
+        dst: &mut [f64],
+    ) -> Result<()> {
         if ch == 0 || ch > crate::format::MAX_CHANNELS as usize {
             return Err(CoreError::InvalidInput(format!(
                 "invalid channel count {ch}"
@@ -950,8 +962,9 @@ impl PolyphaseResampler {
             return Ok(());
         }
         if self.in_rate == self.out_rate {
-            let n = src.len().min(dst.len());
-            dst[..n].copy_from_slice(&src[..n]);
+            let src_start = start_of.saturating_mul(ch).min(src.len());
+            let n = (src.len() - src_start).min(dst.len());
+            dst[..n].copy_from_slice(&src[src_start..src_start + n]);
             return Ok(());
         }
 
@@ -960,7 +973,8 @@ impl PolyphaseResampler {
         let in_frames_i64 = in_frames as i64;
         let mut acc_buf = [0.0_f64; crate::format::MAX_CHANNELS as usize];
 
-        for of in 0..out_frames {
+        for local_of in 0..out_frames {
+            let of = start_of + local_of;
             let (base, phase_idx, interp_alpha) =
                 if let Some(base_u) = ((of as u64) * self.exact_down).checked_div(self.exact_up) {
                     let phase = (of as u64).checked_rem(self.exact_up).unwrap_or(0) as usize;
@@ -1001,7 +1015,7 @@ impl PolyphaseResampler {
                     for (&s, &w) in s_rem.iter().zip(w_rem.iter()) {
                         sum += s * w;
                     }
-                    dst[of] = sum;
+                    dst[local_of] = sum;
                 } else if ch == 2 {
                     let s_win = &src[start_frame * 2..(start_frame + num_taps) * 2];
                     let (mut l0, mut l1, mut l2, mut l3) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
@@ -1026,8 +1040,8 @@ impl PolyphaseResampler {
                         acc_l += pair[0] * w;
                         acc_r += pair[1] * w;
                     }
-                    dst[of * 2] = acc_l;
-                    dst[of * 2 + 1] = acc_r;
+                    dst[local_of * 2] = acc_l;
+                    dst[local_of * 2 + 1] = acc_r;
                 } else {
                     for v in acc_buf[..ch].iter_mut() {
                         *v = 0.0;
@@ -1038,7 +1052,7 @@ impl PolyphaseResampler {
                             *a += s * w;
                         }
                     }
-                    dst[of * ch..of * ch + ch].copy_from_slice(&acc_buf[..ch]);
+                    dst[local_of * ch..local_of * ch + ch].copy_from_slice(&acc_buf[..ch]);
                 }
             } else {
                 // Boundary or non-rational interpolated path (still 0 heap allocations)
@@ -1070,7 +1084,7 @@ impl PolyphaseResampler {
                 }
                 if wsum.abs() > 1e-12 {
                     let inv = 1.0 / wsum;
-                    let d_off = of * ch;
+                    let d_off = local_of * ch;
                     for c in 0..ch {
                         dst[d_off + c] = acc_buf[c] * inv;
                     }
@@ -1421,6 +1435,49 @@ impl Effect for RateEffect {
         )?;
         let out_frames = resampler.output_frames(in_frames);
         let mut out = AudioBuffer::try_zeros(out_fmt, out_frames)?;
+
+        if out_frames >= 32_768 {
+            let workers = std::thread::available_parallelism()
+                .map(std::num::NonZeroUsize::get)
+                .unwrap_or(4)
+                .clamp(1, 8);
+            if workers > 1 {
+                let frames_per_worker = out_frames.div_ceil(workers);
+                let chunk_samples = frames_per_worker * ch;
+                let src_samples = input.samples();
+                let resampler_ref = &resampler;
+                let first_err: std::sync::Mutex<Option<CoreError>> = std::sync::Mutex::new(None);
+                std::thread::scope(|scope| {
+                    for (w_idx, dst_chunk) in
+                        out.samples_mut().chunks_mut(chunk_samples).enumerate()
+                    {
+                        let start_of = w_idx * frames_per_worker;
+                        let err_ref = &first_err;
+                        scope.spawn(move || {
+                            if let Err(e) = resampler_ref.process_range_into(
+                                src_samples,
+                                ch,
+                                start_of,
+                                dst_chunk,
+                            ) {
+                                if let Ok(mut guard) = err_ref.lock() {
+                                    if guard.is_none() {
+                                        *guard = Some(e);
+                                    }
+                                }
+                            }
+                        });
+                    }
+                });
+                if let Ok(mut guard) = first_err.lock() {
+                    if let Some(e) = guard.take() {
+                        return Err(e);
+                    }
+                }
+                return Ok(out);
+            }
+        }
+
         resampler.process_into(input.samples(), ch, out.samples_mut())?;
         Ok(out)
     }

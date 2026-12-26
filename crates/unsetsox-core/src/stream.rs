@@ -562,3 +562,243 @@ pub fn try_stream_wav_to_wav(
 
     Ok(true)
 }
+
+enum ChunkReaderSource {
+    Wav {
+        reader: WavStreamReader,
+        f64_scratch: Vec<f64>,
+    },
+    Flac(crate::flac::FlacStreamDecoder),
+    Symphonia(crate::mp3_ogg::SymphoniaStreamDecoder),
+    Buffered {
+        format: AudioFormat,
+        samples: Vec<f32>,
+        cursor_frames: usize,
+    },
+}
+
+/// Chunked audio reader for Python/Rust streaming pipelines.
+///
+/// Streams WAV/RF64, FLAC, MP3, OGG (Vorbis), and M4A (AAC/ALAC) in **O(1) constant memory**
+/// directly from disk without loading the whole PCM buffer upfront; falls back to chunked
+/// iteration for AIFF and RAW.
+pub struct AudioChunkReader {
+    source: ChunkReaderSource,
+    in_format: AudioFormat,
+    out_format: AudioFormat,
+    chunk_frames: usize,
+    mono: bool,
+    target_sr: Option<u32>,
+}
+
+impl AudioChunkReader {
+    /// Opens an audio file for chunked `f32` iteration with optional mono downmixing and resampling.
+    pub fn open(
+        path: &Path,
+        chunk_frames: usize,
+        target_sr: Option<u32>,
+        mono: bool,
+    ) -> Result<Self> {
+        if chunk_frames == 0 {
+            return Err(CoreError::InvalidInput(
+                "chunk_frames must be >= 1".to_string(),
+            ));
+        }
+        let opts = FileFormatOptions::default();
+        let fmt_kind = resolve_input_format(path, &opts)?;
+
+        if fmt_kind == FileFormat::Wav {
+            let reader = WavStreamReader::open(path)?;
+            let in_format = reader.format();
+            let out_ch = if mono { 1 } else { in_format.channels };
+            let out_sr = target_sr.unwrap_or(in_format.sample_rate);
+            let out_format = AudioFormat::try_new(out_sr, out_ch)?;
+            let scratch_len = STREAM_CHUNK_FRAMES
+                .saturating_mul(in_format.channels as usize)
+                .max(in_format.channels as usize);
+            let f64_scratch = vec![0.0_f64; scratch_len];
+            return Ok(Self {
+                source: ChunkReaderSource::Wav {
+                    reader,
+                    f64_scratch,
+                },
+                in_format,
+                out_format,
+                chunk_frames,
+                mono,
+                target_sr,
+            });
+        }
+
+        if fmt_kind == FileFormat::Flac {
+            let dec = crate::flac::FlacStreamDecoder::open(path, mono)?;
+            let in_format = dec.input_format();
+            let out_ch = dec.output_channels() as u32;
+            let out_sr = target_sr.unwrap_or(in_format.sample_rate);
+            let out_format = AudioFormat::try_new(out_sr, out_ch)?;
+            return Ok(Self {
+                source: ChunkReaderSource::Flac(dec),
+                in_format,
+                out_format,
+                chunk_frames,
+                mono: false,
+                target_sr,
+            });
+        }
+
+        if matches!(
+            fmt_kind,
+            FileFormat::Mp3 | FileFormat::Ogg | FileFormat::M4a
+        ) {
+            let dec = crate::mp3_ogg::SymphoniaStreamDecoder::open(path, fmt_kind, mono)?;
+            let in_format = dec.input_format();
+            let out_ch = dec.output_channels() as u32;
+            let out_sr = target_sr.unwrap_or(in_format.sample_rate);
+            let out_format = AudioFormat::try_new(out_sr, out_ch)?;
+            return Ok(Self {
+                source: ChunkReaderSource::Symphonia(dec),
+                in_format,
+                out_format,
+                chunk_frames,
+                mono: false,
+                target_sr,
+            });
+        }
+
+        // Fallback to unified decoder for AIFF/RAW.
+        let (in_format, samples) = {
+            let (_, buf) = crate::codec::decode_file(path, &opts)?;
+            let in_fmt = buf.format();
+            let ch = in_fmt.channels as usize;
+            let frames = buf.frames();
+            if mono && ch > 1 {
+                let inv = 1.0_f64 / (ch as f64);
+                let mut mono_s = Vec::with_capacity(frames);
+                for frame in buf.samples().chunks_exact(ch) {
+                    let sum: f64 = frame.iter().sum();
+                    mono_s.push((sum * inv) as f32);
+                }
+                (AudioFormat::try_new(in_fmt.sample_rate, 1)?, mono_s)
+            } else {
+                let s: Vec<f32> = buf.samples().iter().map(|&v| v as f32).collect();
+                (in_fmt, s)
+            }
+        };
+
+        let out_sr = target_sr.unwrap_or(in_format.sample_rate);
+        let out_format = AudioFormat::try_new(out_sr, in_format.channels)?;
+        Ok(Self {
+            source: ChunkReaderSource::Buffered {
+                format: in_format,
+                samples,
+                cursor_frames: 0,
+            },
+            in_format,
+            out_format,
+            chunk_frames,
+            mono: false, // already downmixed above
+            target_sr,
+        })
+    }
+
+    #[must_use]
+    pub fn input_format(&self) -> AudioFormat {
+        self.in_format
+    }
+
+    #[must_use]
+    pub fn output_format(&self) -> AudioFormat {
+        self.out_format
+    }
+
+    /// Reads the next chunk of interleaved `f32` samples (`Ok(None)` on EOF).
+    pub fn next_chunk(&mut self) -> Result<Option<(Vec<f32>, usize)>> {
+        let mut raw_f32: Vec<f32> = Vec::new();
+        let raw_channels: usize;
+
+        match &mut self.source {
+            ChunkReaderSource::Wav {
+                reader,
+                f64_scratch,
+            } => {
+                let in_ch = self.in_format.channels as usize;
+                let out_ch = if self.mono { 1 } else { in_ch };
+                raw_channels = out_ch;
+                raw_f32.reserve(self.chunk_frames.saturating_mul(out_ch));
+                let mut frames_collected = 0usize;
+
+                while frames_collected < self.chunk_frames {
+                    let want = (self.chunk_frames - frames_collected).min(STREAM_CHUNK_FRAMES);
+                    let got = reader.read_chunk_into(&mut f64_scratch[..want * in_ch])?;
+                    if got == 0 {
+                        break;
+                    }
+                    let slice = &f64_scratch[..got * in_ch];
+                    if self.mono && in_ch == 2 {
+                        for pair in slice.chunks_exact(2) {
+                            raw_f32.push(((pair[0] + pair[1]) * 0.5) as f32);
+                        }
+                    } else if self.mono && in_ch > 1 {
+                        let inv = 1.0_f64 / (in_ch as f64);
+                        for frame in slice.chunks_exact(in_ch) {
+                            let sum: f64 = frame.iter().sum();
+                            raw_f32.push((sum * inv) as f32);
+                        }
+                    } else {
+                        for &v in slice {
+                            raw_f32.push(v as f32);
+                        }
+                    }
+                    frames_collected += got;
+                }
+                if frames_collected == 0 {
+                    return Ok(None);
+                }
+            }
+            ChunkReaderSource::Flac(dec) => {
+                raw_channels = dec.output_channels();
+                raw_f32.reserve(self.chunk_frames.saturating_mul(raw_channels));
+                let got = dec.read_frames_into(self.chunk_frames, &mut raw_f32)?;
+                if got == 0 {
+                    return Ok(None);
+                }
+            }
+            ChunkReaderSource::Symphonia(dec) => {
+                raw_channels = dec.output_channels();
+                raw_f32.reserve(self.chunk_frames.saturating_mul(raw_channels));
+                let got = dec.read_frames_into(self.chunk_frames, &mut raw_f32)?;
+                if got == 0 {
+                    return Ok(None);
+                }
+            }
+            ChunkReaderSource::Buffered {
+                format,
+                samples,
+                cursor_frames,
+            } => {
+                let ch = format.channels as usize;
+                raw_channels = ch;
+                let total_frames = samples.len() / ch;
+                if *cursor_frames >= total_frames {
+                    return Ok(None);
+                }
+                let end = (*cursor_frames + self.chunk_frames).min(total_frames);
+                raw_f32.extend_from_slice(&samples[*cursor_frames * ch..end * ch]);
+                *cursor_frames = end;
+            }
+        }
+
+        if let Some(target_sr) = self.target_sr {
+            if target_sr != self.in_format.sample_rate {
+                raw_f32 = crate::dsp::resample_interleaved_f32(
+                    &raw_f32,
+                    raw_channels,
+                    self.in_format.sample_rate,
+                    target_sr,
+                )?;
+            }
+        }
+        let out_frames = raw_f32.len().checked_div(raw_channels).unwrap_or(0);
+        Ok(Some((raw_f32, out_frames)))
+    }
+}

@@ -129,8 +129,10 @@ def load(
     dtype: DtypeSpec = "float32",
     channels_first: bool = False,
     effects: Optional[EffectsSpec] = None,
+    as_torch: bool = False,
 ) -> Tuple[Any, int]:
-    """Load an audio file directly into a NumPy `ndarray` with O(1) WAV seek and GIL released.
+    """Load an audio file directly into a NumPy `ndarray` (or PyTorch `Tensor` when `as_torch=True`)
+    with O(1) WAV seek, fast `f32` WAV/FLAC decode, and GIL released.
 
     Returns `(samples, sample_rate)`. Mono arrays have shape `(frames,)` when `channels_first=False`;
     multi-channel arrays have shape `(frames, channels)` or `(channels, frames)` when `channels_first=True`.
@@ -146,8 +148,9 @@ def load_bytes(
     dtype: DtypeSpec = "float32",
     channels_first: bool = False,
     effects: Optional[EffectsSpec] = None,
+    as_torch: bool = False,
 ) -> Tuple[Any, int]:
-    """Load in-memory audio bytes directly into a NumPy `ndarray` with zero temporary files."""
+    """Load in-memory audio bytes directly into a NumPy `ndarray` (or PyTorch `Tensor`) with zero temporary files."""
     ...
 
 def load_batch(
@@ -159,8 +162,14 @@ def load_batch(
     dtype: DtypeSpec = "float32",
     channels_first: bool = False,
     jobs: Optional[int] = None,
-) -> List[Tuple[Any, int]]:
-    """Load a batch of audio files in parallel across native Rust threads (GIL released), preserving order."""
+    pad: bool = False,
+    as_torch: bool = False,
+) -> Any:
+    """Load a batch of audio files in parallel across native Rust threads (GIL released), preserving order.
+
+    When `pad=False`, returns `list[tuple[ndarray | Tensor, int]]`.
+    When `pad=True`, returns `(batch_array, lengths_int64, sample_rate)`.
+    """
     ...
 
 def save(
@@ -263,11 +272,12 @@ def mel_spectrogram(
     top_db: Optional[float] = None,
     offset: float = 0.0,
     duration: Optional[float] = None,
+    as_torch: bool = False,
 ) -> Any:
     """Compute a Mel or log-Mel dB spectrogram directly from an audio file in one GIL-released Rust pass.
 
     Defaults match OpenAI Whisper (`sr=16000, n_fft=400, hop_length=160, n_mels=80`).
-    Returns a float32 NumPy array of shape `(n_mels, n_frames)`.
+    Returns a float32 NumPy array (or zero-copy `torch.Tensor` when `as_torch=True`) of shape `(n_mels, n_frames)`.
     """
     ...
 
@@ -285,6 +295,113 @@ def mel_spectrogram_array(
     log_mel: bool = False,
     top_db: Optional[float] = None,
     channels_first: bool = False,
+    as_torch: bool = False,
 ) -> Any:
     """Compute a Mel or log-Mel dB spectrogram from an in-memory NumPy `ndarray` or PyTorch `Tensor`."""
+    ...
+
+def stft(
+    path: str,
+    sr: Optional[int] = None,
+    n_fft: int = 2048,
+    hop_length: int = 512,
+    power: float = 1.0,
+    center: bool = True,
+    offset: float = 0.0,
+    duration: Optional[float] = None,
+    return_complex: bool = False,
+    as_torch: bool = False,
+) -> Any:
+    """Compute an STFT magnitude (`power=1.0`), power (`power=2.0`), or complex (`return_complex=True`) spectrogram.
+
+    Returns shape `(n_fft // 2 + 1, n_frames)` as `float32` (or `complex64` when `return_complex=True`).
+    """
+    ...
+
+def stft_array(
+    samples: Any,
+    sample_rate: int,
+    n_fft: int = 2048,
+    hop_length: int = 512,
+    power: float = 1.0,
+    center: bool = True,
+    channels_first: bool = False,
+    return_complex: bool = False,
+    as_torch: bool = False,
+) -> Any:
+    """Compute an STFT magnitude/power or complex spectrogram from an in-memory NumPy `ndarray` or PyTorch `Tensor`."""
+    ...
+
+def istft(
+    stft_matrix: Any,
+    hop_length: Optional[int] = None,
+    center: bool = True,
+    length: Optional[int] = None,
+    as_torch: bool = False,
+) -> Any:
+    """Inverse STFT reconstructing a 1D `float32` waveform from a complex `(n_bins, n_frames)` spectrogram."""
+    ...
+
+def mfcc(
+    path: str,
+    sr: Optional[int] = 16000,
+    n_mfcc: int = 20,
+    n_fft: int = 2048,
+    hop_length: int = 512,
+    n_mels: int = 128,
+    fmin: float = 0.0,
+    fmax: Optional[float] = None,
+    center: bool = True,
+    htk: bool = False,
+    top_db: Optional[float] = 80.0,
+    offset: float = 0.0,
+    duration: Optional[float] = None,
+    as_torch: bool = False,
+) -> Any:
+    """Compute MFCCs (orthonormal DCT-II on log-Mel dB) directly from an audio file in one GIL-released Rust pass.
+
+    Returns a float32 NumPy array (or zero-copy `torch.Tensor` when `as_torch=True`) of shape `(n_mfcc, n_frames)`.
+    """
+    ...
+
+def mfcc_array(
+    samples: Any,
+    sample_rate: int,
+    n_mfcc: int = 20,
+    n_fft: int = 2048,
+    hop_length: int = 512,
+    n_mels: int = 128,
+    fmin: float = 0.0,
+    fmax: Optional[float] = None,
+    center: bool = True,
+    htk: bool = False,
+    top_db: Optional[float] = 80.0,
+    channels_first: bool = False,
+    as_torch: bool = False,
+) -> Any:
+    """Compute MFCCs from an in-memory NumPy `ndarray` or PyTorch `Tensor`."""
+    ...
+
+class AudioChunkIterator:
+    """Constant-memory streaming audio chunk iterator returned by `iter_chunks`."""
+
+    @property
+    def sample_rate(self) -> int: ...
+    @property
+    def channels(self) -> int: ...
+    def close(self) -> None: ...
+    def __iter__(self) -> "AudioChunkIterator": ...
+    def __next__(self) -> Tuple[Any, int]: ...
+    def __enter__(self) -> "AudioChunkIterator": ...
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> bool: ...
+
+def iter_chunks(
+    path: str,
+    chunk_frames: int = 65536,
+    sr: Optional[int] = None,
+    mono: bool = False,
+    channels_first: bool = False,
+    as_torch: bool = False,
+) -> AudioChunkIterator:
+    """Stream an audio file in fixed-frame chunks with constant O(1) memory for WAV/RF64."""
     ...
