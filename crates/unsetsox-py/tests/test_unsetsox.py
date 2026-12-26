@@ -245,3 +245,34 @@ def test_split_silence_file_and_array(tmp_path: Path) -> None:
     )
     assert len(arr_segs) == 2
     assert arr_segs[0]["audio"].ndim == 1
+
+
+def test_audit_file_and_array(tmp_path: Path) -> None:
+    np = pytest.importorskip("numpy")
+
+    sr = 48000
+    t = np.arange(sr // 2, dtype=np.float32) / sr
+    clean = (0.25 * np.sin(2.0 * np.pi * 1000.0 * t)).astype(np.float32)
+    clipped = np.clip(1.25 * np.sin(2.0 * np.pi * 1000.0 * t), -1.0, 1.0).astype(np.float32)
+    dc_biased = (0.2 * np.sin(2.0 * np.pi * 1000.0 * t) + 0.06).astype(np.float32)
+    silent = np.zeros(sr // 2, dtype=np.float32)
+
+    clean_path = tmp_path / "clean.wav"
+    unsetsox.save(str(clean_path), clean, sr, bits_per_sample=24)
+
+    rep_clean = unsetsox.audit(str(clean_path))
+    assert rep_clean["passed"] is True
+    assert rep_clean["issues"] == []
+    assert rep_clean["clipped_samples"] == 0
+
+    rep_clip = unsetsox.audit_array(clipped, sr)
+    assert rep_clip["passed"] is False
+    assert "clipped" in rep_clip["issues"]
+    assert "true_peak_exceeded" in rep_clip["issues"]
+    assert rep_clip["clipped_samples"] > 0
+
+    rep_dc = unsetsox.audit_array(dc_biased, sr)
+    assert "dc_offset" in rep_dc["issues"]
+
+    rep_sil = unsetsox.audit_array(silent, sr)
+    assert "silent" in rep_sil["issues"]

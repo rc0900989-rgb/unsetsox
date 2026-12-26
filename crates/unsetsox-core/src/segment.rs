@@ -408,8 +408,14 @@ mod tests {
         let total_frames = (f64::from(sr) * 2.9).round() as usize;
         let mut samples = vec![0.0_f64; total_frames * (ch as usize)];
         let ranges = [
-            ((0.5 * f64::from(sr)) as usize, (1.1 * f64::from(sr)) as usize),
-            ((1.6 * f64::from(sr)) as usize, (2.4 * f64::from(sr)) as usize),
+            (
+                (0.5 * f64::from(sr)) as usize,
+                (1.1 * f64::from(sr)) as usize,
+            ),
+            (
+                (1.6 * f64::from(sr)) as usize,
+                (2.4 * f64::from(sr)) as usize,
+            ),
         ];
         for (start, end) in ranges {
             for f in start..end {
@@ -444,17 +450,18 @@ mod tests {
 
         let extracted = extract_segments(&buf, &segs)?;
         assert_eq!(extracted.len(), 2);
-        assert_eq!(extracted[0].frames(), segs[0].end_frame - segs[0].start_frame);
+        assert_eq!(
+            extracted[0].frames(),
+            segs[0].end_frame - segs[0].start_frame
+        );
         Ok(())
     }
 
     #[test]
     fn decode_file_slice_wav_exact_seek_matches_in_memory_slice() -> Result<()> {
         let buf = make_segmented_buffer(48_000, 2)?;
-        let tmp_wav = std::env::temp_dir().join(format!(
-            "unsetsox_slice_test_{}.wav",
-            std::process::id()
-        ));
+        let tmp_wav =
+            std::env::temp_dir().join(format!("unsetsox_slice_test_{}.wav", std::process::id()));
         let opts = FileFormatOptions {
             file_format: Some(FileFormat::Wav),
             bits_per_sample: Some(16),
@@ -463,7 +470,8 @@ mod tests {
         encode_file(&tmp_wav, &buf, &opts)?;
 
         let (_, full) = decode_file(&tmp_wav, &FileFormatOptions::default())?;
-        let (_, sliced) = decode_file_slice(&tmp_wav, &FileFormatOptions::default(), 0.5, Some(0.6))?;
+        let (_, sliced) =
+            decode_file_slice(&tmp_wav, &FileFormatOptions::default(), 0.5, Some(0.6))?;
         let expected = full.slice_frames(24_000, Some(28_800))?;
 
         assert_eq!(sliced.format(), expected.format());

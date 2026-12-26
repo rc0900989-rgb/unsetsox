@@ -134,10 +134,7 @@ fn pipe_speed_tempo_pitch_effects() {
 #[test]
 fn output_rate_and_channels_flags_work_for_single_file_and_batch() {
     let wav_in = make_sine_wav_bytes(48_000, 2, 0.25, 440.0, 0.5);
-    let tmp = std::env::temp_dir().join(format!(
-        "unsetsox_rc_test_{}",
-        std::process::id()
-    ));
+    let tmp = std::env::temp_dir().join(format!("unsetsox_rc_test_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
     let in_dir = tmp.join("in");
     let out_dir = tmp.join("out");

@@ -391,8 +391,11 @@ fn run_audit(args: &[String]) -> Result<CliOutcome, String> {
             match res {
                 AuditEntryResult::Ok(rep) => {
                     let status = if rep.passed { "pass" } else { "flagged" };
-                    let issues_json: Vec<String> =
-                        rep.issues.iter().map(|iss| json_escape(iss.code())).collect();
+                    let issues_json: Vec<String> = rep
+                        .issues
+                        .iter()
+                        .map(|iss| json_escape(iss.code()))
+                        .collect();
                     let _ = writeln!(
                         buf,
                         "    {{\"path\": {p_json}, \"status\": \"{status}\", \"sample_rate\": {}, \"channels\": {}, \"bits_per_sample\": {}, \"frames\": {}, \"duration_secs\": {:.4}, \"integrated_lufs\": {}, \"true_peak_dbtp\": {}, \"peak_db\": {}, \"rms_db\": {}, \"dc_offset\": {:.6}, \"clipped_samples\": {}, \"issues\": [{}]}}{comma}",

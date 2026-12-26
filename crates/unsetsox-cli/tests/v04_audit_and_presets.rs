@@ -63,13 +63,7 @@ fn cli_audit_flags_defects_and_outputs_json_with_strict_exit() {
         sine_samples(48_000, 1, 0.5, 1000.0, 0.2, 0.06),
         16,
     );
-    write_wav(
-        &tmp.join("04_silent.wav"),
-        48_000,
-        1,
-        vec![0.0; 24_000],
-        16,
-    );
+    write_wav(&tmp.join("04_silent.wav"), 48_000, 1, vec![0.0; 24_000], 16);
 
     let exe = env!("CARGO_BIN_EXE_unsetsox");
     let out = Command::new(exe)
@@ -139,9 +133,11 @@ fn cli_batch_presets_and_skip_existing() {
         .status()
         .expect("run broadcast preset");
     assert!(st_b.success());
-    let (b_meta, b_buf) =
-        decode_file(&broadcast_dir.join("clip.wav"), &FileFormatOptions::default())
-            .expect("decode broadcast");
+    let (b_meta, b_buf) = decode_file(
+        &broadcast_dir.join("clip.wav"),
+        &FileFormatOptions::default(),
+    )
+    .expect("decode broadcast");
     assert_eq!(b_meta.sample_rate, 48_000);
     assert_eq!(b_meta.bits_per_sample, 24);
     let b_loud = measure_loudness(&b_buf);
