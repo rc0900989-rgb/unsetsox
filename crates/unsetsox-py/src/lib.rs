@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 
 use pyo3::exceptions::{PyImportError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyAny, PyBytes, PyDict, PyList, PyTuple};
+use pyo3::types::{PyAny, PyByteArray, PyBytes, PyDict, PyList, PyTuple};
 
 use unsetsox_core::{
     audit_buffer, audit_file, build_effect, decode_bytes, decode_bytes_slice, decode_file,
@@ -206,16 +206,28 @@ fn apply_post_format_overrides(
 ) -> std::result::Result<AudioBuffer, CoreError> {
     let mut post_chain = EffectChain::new();
     let mut needs_post = false;
+    let cur_ch = buffer.format().channels;
+    let cur_sr = buffer.format().sample_rate;
+    let downmix_first = channels.is_some_and(|ch| ch < cur_ch);
+
+    if downmix_first {
+        if let Some(ch) = channels {
+            post_chain.push(build_effect("channels", &[ch.to_string()])?);
+            needs_post = true;
+        }
+    }
     if let Some(sr) = sample_rate {
-        if sr != buffer.format().sample_rate {
+        if sr != cur_sr {
             post_chain.push(build_effect("rate", &[sr.to_string()])?);
             needs_post = true;
         }
     }
-    if let Some(ch) = channels {
-        if ch != buffer.format().channels {
-            post_chain.push(build_effect("channels", &[ch.to_string()])?);
-            needs_post = true;
+    if !downmix_first {
+        if let Some(ch) = channels {
+            if ch != cur_ch {
+                post_chain.push(build_effect("channels", &[ch.to_string()])?);
+                needs_post = true;
+            }
         }
     }
     if needs_post {
@@ -284,23 +296,22 @@ fn bytes_to_numpy<'py>(
     channels_first: bool,
 ) -> PyResult<Bound<'py, PyAny>> {
     let np = import_numpy(py)?;
-    let py_bytes = PyBytes::new(py, raw);
+    // Using `bytearray` gives a writable, C-contiguous NumPy view with zero extra `.copy()`.
+    let py_buf = PyByteArray::new(py, raw);
     let kwargs = PyDict::new(py);
     kwargs.set_item("dtype", dtype.numpy_str())?;
-    let flat = np.call_method("frombuffer", (py_bytes,), Some(&kwargs))?;
+    let flat = np.call_method("frombuffer", (py_buf,), Some(&kwargs))?;
 
-    let reshaped = if channels == 1 && !channels_first {
+    if channels == 1 && !channels_first {
         let shape = PyTuple::new(py, [frames])?;
-        flat.call_method1("reshape", (shape,))?
+        flat.call_method1("reshape", (shape,))
     } else if channels_first {
         let shape = PyTuple::new(py, [channels as usize, frames])?;
-        flat.call_method1("reshape", (shape,))?
+        flat.call_method1("reshape", (shape,))
     } else {
         let shape = PyTuple::new(py, [frames, channels as usize])?;
-        flat.call_method1("reshape", (shape,))?
-    };
-
-    reshaped.call_method0("copy")
+        flat.call_method1("reshape", (shape,))
+    }
 }
 
 /// Extracts a NumPy `ndarray`, PyTorch `Tensor`, or Python sequence into an `AudioBuffer`.
@@ -846,15 +857,12 @@ fn py_split_silence<'py>(
         hop_ms,
     };
 
+    type PackedAudio = (Vec<u8>, usize);
+    type SplitFileEntry = (SilenceSegment, Option<PackedAudio>, Option<PathBuf>);
+
     let (fmt, results) = py
         .allow_threads(
-            || -> std::result::Result<
-                (
-                    AudioFormat,
-                    Vec<(SilenceSegment, Option<(Vec<u8>, usize)>, Option<PathBuf>)>,
-                ),
-                CoreError,
-            > {
+            || -> std::result::Result<(AudioFormat, Vec<SplitFileEntry>), CoreError> {
                 let (in_meta, buffer) =
                     decode_file(Path::new(path), &FileFormatOptions::default())?;
                 let target_ch = if mono { Some(1) } else { None };
@@ -979,28 +987,29 @@ fn split_silence_array<'py>(
         hop_ms,
     };
 
+    type PackedAudio = (Vec<u8>, usize);
+    type SplitArrayEntry = (SilenceSegment, Option<PackedAudio>);
+
     let results = py
-        .allow_threads(
-            || -> std::result::Result<Vec<(SilenceSegment, Option<(Vec<u8>, usize)>)>, CoreError> {
-                let segments = split_silence(&buffer, &cfg)?;
-                let seg_buffers = if include_audio {
-                    extract_segments(&buffer, &segments)?
+        .allow_threads(|| -> std::result::Result<Vec<SplitArrayEntry>, CoreError> {
+            let segments = split_silence(&buffer, &cfg)?;
+            let seg_buffers = if include_audio {
+                extract_segments(&buffer, &segments)?
+            } else {
+                Vec::new()
+            };
+            let mut out = Vec::with_capacity(segments.len());
+            for (idx, seg) in segments.into_iter().enumerate() {
+                let packed = if include_audio {
+                    let sb = &seg_buffers[idx];
+                    Some((pack_buffer_bytes(sb, dt, channels_first), sb.frames()))
                 } else {
-                    Vec::new()
+                    None
                 };
-                let mut out = Vec::with_capacity(segments.len());
-                for (idx, seg) in segments.into_iter().enumerate() {
-                    let packed = if include_audio {
-                        let sb = &seg_buffers[idx];
-                        Some((pack_buffer_bytes(sb, dt, channels_first), sb.frames()))
-                    } else {
-                        None
-                    };
-                    out.push((seg, packed));
-                }
-                Ok(out)
-            },
-        )
+                out.push((seg, packed));
+            }
+            Ok(out)
+        })
         .map_err(core_err_to_py)?;
 
     let py_list = PyList::empty(py);
