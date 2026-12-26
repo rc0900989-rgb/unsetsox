@@ -222,6 +222,49 @@ def run_benchmarks(repeats: int, long_secs: float, threads: int, keep_fixtures: 
             )
         results.append(row5)
 
+        # 6. End-to-End File -> Whisper Log-Mel Spectrogram (30s 48k stereo -> [80, 3001] f32)
+        row6: dict[str, Any] = {"task": "E2E Whisper Log-Mel (30s WAV -> [80, 3001])"}
+        row6["unsetsox"] = _measure(
+            lambda: unsetsox.mel_spectrogram(
+                str(clip_path),
+                sr=16_000,
+                n_fft=400,
+                hop_length=160,
+                n_mels=80,
+                log_mel=True,
+                top_db=80.0,
+            ),
+            repeats,
+        )
+        if librosa is not None:
+            def _librosa_e2e_mel() -> Any:
+                y, _ = librosa.load(str(clip_path), sr=16_000, mono=True)
+                s = librosa.feature.melspectrogram(
+                    y=y, sr=16_000, n_fft=400, hop_length=160, n_mels=80
+                )
+                return librosa.power_to_db(s, top_db=80.0)
+
+            row6["librosa"] = _measure(_librosa_e2e_mel, repeats)
+        results.append(row6)
+
+        # 7. Pure Mel Spectrogram from in-memory 30s 16k array
+        y16_ref, _ = unsetsox.load(str(clip_path), sr=16_000, mono=True, dtype="float32")
+        row7: dict[str, Any] = {"task": "Mel spectrogram array (30s 16k -> [80, 3001])"}
+        row7["unsetsox"] = _measure(
+            lambda: unsetsox.mel_spectrogram_array(
+                y16_ref, 16_000, n_fft=400, hop_length=160, n_mels=80
+            ),
+            repeats,
+        )
+        if librosa is not None:
+            row7["librosa"] = _measure(
+                lambda: librosa.feature.melspectrogram(
+                    y=y16_ref, sr=16_000, n_fft=400, hop_length=160, n_mels=80
+                ),
+                repeats,
+            )
+        results.append(row7)
+
         # 6. Multi-threaded GIL-release scaling + Audio Quality SNR check
         n_jobs = threads * 2
 
@@ -263,6 +306,19 @@ def run_benchmarks(repeats: int, long_secs: float, threads: int, keep_fixtures: 
             corr = float(np.corrcoef(u_mid, l_mid)[0, 1])
             scaling["resample_snr_vs_librosa_db"] = round(snr_db, 2)
             scaling["resample_corr_vs_librosa"] = round(corr, 6)
+
+            m_u = unsetsox.mel_spectrogram_array(
+                y16_ref, 16_000, n_fft=400, hop_length=160, n_mels=80
+            )
+            m_l = librosa.feature.melspectrogram(
+                y=y16_ref, sr=16_000, n_fft=400, hop_length=160, n_mels=80
+            )
+            mel_corr = float(np.corrcoef(m_u.ravel(), m_l.ravel())[0, 1])
+            mel_max_rel = float(
+                np.max(np.abs(m_u - m_l)) / max(float(np.max(np.abs(m_l))), 1e-12)
+            )
+            scaling["mel_corr_vs_librosa"] = round(mel_corr, 6)
+            scaling["mel_max_rel_err"] = mel_max_rel
 
         env_info = {
             "python": platform.python_version(),
@@ -326,6 +382,12 @@ def _print_markdown(report: dict[str, Any]) -> None:
             f"**Resample fidelity vs librosa (`soxr_hq`)**: "
             f"SNR = `{g['resample_snr_vs_librosa_db']:.2f} dB`, "
             f"Pearson r = `{g['resample_corr_vs_librosa']:.6f}`"
+        )
+    if "mel_corr_vs_librosa" in g:
+        print(
+            f"**Mel spectrogram fidelity vs librosa**: "
+            f"Pearson r = `{g['mel_corr_vs_librosa']:.6f}`, "
+            f"max rel err = `{g['mel_max_rel_err']:.2e}`"
         )
 
     if sf is None or librosa is None:

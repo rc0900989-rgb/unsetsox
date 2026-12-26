@@ -23,9 +23,10 @@ use unsetsox_core::{
     audit_buffer, audit_file, build_effect, decode_bytes, decode_bytes_slice, decode_file,
     decode_file_slice, decode_raw_wav_to_f32_le_bytes, decode_wav_slice_f32, encode_bytes,
     encode_file, extract_segments, inspect_bytes, inspect_file, measure_loudness,
-    read_wav_slice_raw, resample_interleaved_f32, split_silence, split_silence_f32,
-    AudioAuditReport, AudioBuffer, AudioFormat, AudioMetadata, AuditThresholds, CoreError,
-    EffectChain, FileFormat, FileFormatOptions, RawWavSlice, SilenceSegment, SplitSilenceConfig,
+    mel_spectrogram_f32, read_wav_slice_raw, resample_interleaved_f32, split_silence,
+    split_silence_f32, AudioAuditReport, AudioBuffer, AudioFormat, AudioMetadata, AuditThresholds,
+    CoreError, EffectChain, FileFormat, FileFormatOptions, MelConfig, RawWavSlice, SilenceSegment,
+    SplitSilenceConfig,
 };
 
 const KNOWN_EFFECTS: &[&str] = &[
@@ -1502,6 +1503,251 @@ fn audit_array<'py>(
     audit_report_to_dict(py, None, &rep)
 }
 
+fn py_array_to_mono_f32(
+    py: Python<'_>,
+    samples: &Bound<'_, PyAny>,
+    channels_first: bool,
+) -> PyResult<Vec<f32>> {
+    let np = import_numpy(py)?;
+    let array_like =
+        if samples.hasattr("detach")? && samples.hasattr("cpu")? && samples.hasattr("numpy")? {
+            samples
+                .call_method0("detach")?
+                .call_method0("cpu")?
+                .call_method0("numpy")?
+        } else {
+            samples.clone()
+        };
+
+    let kwargs = PyDict::new(py);
+    kwargs.set_item("dtype", "<f4")?;
+    let contiguous = np.call_method("ascontiguousarray", (array_like,), Some(&kwargs))?;
+    let shape: Vec<usize> = contiguous.getattr("shape")?.extract()?;
+    let bytes_obj = contiguous.call_method0("tobytes")?;
+    let raw: &[u8] = bytes_obj.extract()?;
+
+    match shape.as_slice() {
+        [n] => {
+            let mut out = Vec::with_capacity(*n);
+            for c in raw.chunks_exact(4) {
+                out.push(f32::from_le_bytes([c[0], c[1], c[2], c[3]]));
+            }
+            Ok(out)
+        }
+        [d0, d1] => {
+            let (frames, ch) = if channels_first {
+                (*d1, *d0)
+            } else {
+                (*d0, *d1)
+            };
+            if ch == 0 {
+                return Ok(Vec::new());
+            }
+            let inv_ch = 1.0_f32 / (ch as f32);
+            let mut out = vec![0.0_f32; frames];
+            if channels_first {
+                for c in 0..ch {
+                    let base = c * frames * 4;
+                    for (f, dst) in out.iter_mut().enumerate() {
+                        let off = base + f * 4;
+                        let v = f32::from_le_bytes([
+                            raw[off],
+                            raw[off + 1],
+                            raw[off + 2],
+                            raw[off + 3],
+                        ]);
+                        *dst += v * inv_ch;
+                    }
+                }
+            } else {
+                for (f, dst) in out.iter_mut().enumerate() {
+                    let base = f * ch * 4;
+                    let mut sum = 0.0_f32;
+                    for c in 0..ch {
+                        let off = base + c * 4;
+                        sum += f32::from_le_bytes([
+                            raw[off],
+                            raw[off + 1],
+                            raw[off + 2],
+                            raw[off + 3],
+                        ]);
+                    }
+                    *dst = sum * inv_ch;
+                }
+            }
+            Ok(out)
+        }
+        other => Err(PyValueError::new_err(format!(
+            "expected 1D (frames,) or 2D audio array, got shape {other:?}"
+        ))),
+    }
+}
+
+fn mel_to_numpy<'py>(
+    py: Python<'py>,
+    data: &[f32],
+    n_mels: usize,
+    n_frames: usize,
+) -> PyResult<Bound<'py, PyAny>> {
+    let np = import_numpy(py)?;
+    let byte_len = data.len().saturating_mul(4);
+    let py_buf = PyByteArray::new_with(py, byte_len, |dst: &mut [u8]| -> PyResult<()> {
+        for (chunk, &v) in dst.chunks_exact_mut(4).zip(data.iter()) {
+            chunk.copy_from_slice(&v.to_le_bytes());
+        }
+        Ok(())
+    })?;
+    let kwargs = PyDict::new(py);
+    kwargs.set_item("dtype", "<f4")?;
+    let flat = np.call_method("frombuffer", (py_buf,), Some(&kwargs))?;
+    let shape = PyTuple::new(py, [n_mels, n_frames])?;
+    flat.call_method1("reshape", (shape,))
+}
+
+/// Computes a Mel spectrogram (or log-Mel dB spectrogram) directly from an audio file
+/// in one GIL-released Rust pass (decode -> mono -> resample -> STFT -> sparse Mel filterbank).
+///
+/// Defaults match OpenAI Whisper (`sr=16000, n_fft=400, hop_length=160, n_mels=80`).
+/// Returns a float32 NumPy array of shape `(n_mels, n_frames)`.
+#[pyfunction]
+#[pyo3(signature = (
+    path,
+    sr = Some(16000),
+    n_fft = 400,
+    hop_length = 160,
+    n_mels = 80,
+    fmin = 0.0,
+    fmax = None,
+    power = 2.0,
+    center = true,
+    htk = false,
+    log_mel = false,
+    top_db = None,
+    offset = 0.0,
+    duration = None
+))]
+#[allow(clippy::too_many_arguments)]
+fn mel_spectrogram<'py>(
+    py: Python<'py>,
+    path: &str,
+    sr: Option<u32>,
+    n_fft: usize,
+    hop_length: usize,
+    n_mels: usize,
+    fmin: f64,
+    fmax: Option<f64>,
+    power: f32,
+    center: bool,
+    htk: bool,
+    log_mel: bool,
+    top_db: Option<f32>,
+    offset: f64,
+    duration: Option<f64>,
+) -> PyResult<Bound<'py, PyAny>> {
+    let _ = import_numpy(py)?;
+    let cfg = MelConfig {
+        n_fft,
+        hop_length,
+        n_mels,
+        fmin,
+        fmax,
+        power,
+        center,
+        htk,
+        log_mel,
+        top_db,
+    };
+
+    let mel = py
+        .allow_threads(|| -> std::result::Result<_, CoreError> {
+            let (mut fmt, mut samples) = if let Some((f, s)) = decode_wav_slice_f32(
+                Path::new(path),
+                &FileFormatOptions::default(),
+                offset,
+                duration,
+                true,
+            )? {
+                (f, s)
+            } else {
+                let (_, buf) = decode_file_slice(
+                    Path::new(path),
+                    &FileFormatOptions::default(),
+                    offset,
+                    duration,
+                )?;
+                let buf = apply_post_format_overrides(buf, None, Some(1))?;
+                let f = buf.format();
+                let s: Vec<f32> = buf.samples().iter().map(|&v| v as f32).collect();
+                (f, s)
+            };
+
+            if let Some(target_sr) = sr {
+                if target_sr != fmt.sample_rate {
+                    samples = resample_interleaved_f32(&samples, 1, fmt.sample_rate, target_sr)?;
+                    fmt.sample_rate = target_sr;
+                }
+            }
+            mel_spectrogram_f32(&samples, fmt.sample_rate, &cfg)
+        })
+        .map_err(core_err_to_py)?;
+
+    mel_to_numpy(py, &mel.data, mel.n_mels, mel.n_frames)
+}
+
+/// Computes a Mel spectrogram (or log-Mel dB spectrogram) from an in-memory NumPy `ndarray`
+/// or PyTorch `Tensor` with GIL released. Returns float32 array of shape `(n_mels, n_frames)`.
+#[pyfunction]
+#[pyo3(signature = (
+    samples,
+    sample_rate,
+    n_fft = 400,
+    hop_length = 160,
+    n_mels = 80,
+    fmin = 0.0,
+    fmax = None,
+    power = 2.0,
+    center = true,
+    htk = false,
+    log_mel = false,
+    top_db = None,
+    channels_first = false
+))]
+#[allow(clippy::too_many_arguments)]
+fn mel_spectrogram_array<'py>(
+    py: Python<'py>,
+    samples: &Bound<'py, PyAny>,
+    sample_rate: u32,
+    n_fft: usize,
+    hop_length: usize,
+    n_mels: usize,
+    fmin: f64,
+    fmax: Option<f64>,
+    power: f32,
+    center: bool,
+    htk: bool,
+    log_mel: bool,
+    top_db: Option<f32>,
+    channels_first: bool,
+) -> PyResult<Bound<'py, PyAny>> {
+    let mono = py_array_to_mono_f32(py, samples, channels_first)?;
+    let cfg = MelConfig {
+        n_fft,
+        hop_length,
+        n_mels,
+        fmin,
+        fmax,
+        power,
+        center,
+        htk,
+        log_mel,
+        top_db,
+    };
+    let mel = py
+        .allow_threads(|| mel_spectrogram_f32(&mono, sample_rate, &cfg))
+        .map_err(core_err_to_py)?;
+    mel_to_numpy(py, &mel.data, mel.n_mels, mel.n_frames)
+}
+
 #[pymodule]
 fn unsetsox(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(info, m)?)?;
@@ -1518,5 +1764,7 @@ fn unsetsox(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(split_silence_array, m)?)?;
     m.add_function(wrap_pyfunction!(audit, m)?)?;
     m.add_function(wrap_pyfunction!(audit_array, m)?)?;
+    m.add_function(wrap_pyfunction!(mel_spectrogram, m)?)?;
+    m.add_function(wrap_pyfunction!(mel_spectrogram_array, m)?)?;
     Ok(())
 }

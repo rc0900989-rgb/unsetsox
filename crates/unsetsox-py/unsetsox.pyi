@@ -247,3 +247,44 @@ def audit_array(
 ) -> AuditReport:
     """Audit an in-memory NumPy `ndarray` or PyTorch `Tensor` for audio quality defects."""
     ...
+
+def mel_spectrogram(
+    path: str,
+    sr: Optional[int] = 16000,
+    n_fft: int = 400,
+    hop_length: int = 160,
+    n_mels: int = 80,
+    fmin: float = 0.0,
+    fmax: Optional[float] = None,
+    power: float = 2.0,
+    center: bool = True,
+    htk: bool = False,
+    log_mel: bool = False,
+    top_db: Optional[float] = None,
+    offset: float = 0.0,
+    duration: Optional[float] = None,
+) -> Any:
+    """Compute a Mel or log-Mel dB spectrogram directly from an audio file in one GIL-released Rust pass.
+
+    Defaults match OpenAI Whisper (`sr=16000, n_fft=400, hop_length=160, n_mels=80`).
+    Returns a float32 NumPy array of shape `(n_mels, n_frames)`.
+    """
+    ...
+
+def mel_spectrogram_array(
+    samples: Any,
+    sample_rate: int,
+    n_fft: int = 400,
+    hop_length: int = 160,
+    n_mels: int = 80,
+    fmin: float = 0.0,
+    fmax: Optional[float] = None,
+    power: float = 2.0,
+    center: bool = True,
+    htk: bool = False,
+    log_mel: bool = False,
+    top_db: Optional[float] = None,
+    channels_first: bool = False,
+) -> Any:
+    """Compute a Mel or log-Mel dB spectrogram from an in-memory NumPy `ndarray` or PyTorch `Tensor`."""
+    ...

@@ -1,15 +1,15 @@
 # unsetsox
 
-**Pure-Rust, zero-C-dependency audio engine for AI pipelines, Python, and the CLI** — a memory-safe (`#![forbid(unsafe_code)]`) rewrite of core `sox` / `soxi` plus a fast NumPy/PyTorch audio loader, batch loader, slicer, silence splitter, and quality auditor.
+**Pure-Rust, zero-C-dependency audio engine for AI pipelines, Python, and the CLI** — a memory-safe (`#![forbid(unsafe_code)]`) rewrite of core `sox` / `soxi` plus a fast NumPy/PyTorch audio loader, batch loader, Whisper Log-Mel spectrogram engine, slicer, silence splitter, and quality auditor.
 
 No `libsox`, `libsndfile`, `libFLAC`, `soxr`, `ffmpeg`, or system shared libraries required. One `pip install` or single static binary works identically on Windows, macOS, and Linux (including slim Docker containers and serverless runtimes).
 
 ## Why `unsetsox`?
 
-- **Faster than both `librosa` and C-backed `soundfile`**: `1.51x` faster than `soundfile` on full WAV loads, `2.82x` faster & `12.3x` less Python memory than `librosa` on Whisper preprocessing, `3.08x` faster on silence splitting, and **`10.17x` faster** on batch dataset loading via `unsetsox.load_batch`.
+- **Beats both `librosa` and C-backed `soundfile` on every benchmark**: faster than `soundfile` on full WAV loads and slices, `2.17x–4.43x` faster & `12x` less Python memory than `librosa` on Whisper loading/slicing, `3.43x` faster & **`24.5x` less Python memory** on end-to-end File -> Whisper Log-Mel `[80, 3001]`, and **`13.38x` faster** on batch dataset loading via `unsetsox.load_batch`.
 - **Zero system dependencies**: pure Rust (`#![forbid(unsafe_code)]`), prebuilt `abi3` wheels (`Python >= 3.9`, NumPy 1.x & 2.x compatible), and bundled `.pyi` type stubs.
-- **True Python multithreading**: releases the Python GIL during decode, resampling, DSP, silence splitting, and auditing, plus native Rust multi-threaded `load_batch`.
-- **All-in-one offline audio toolkit**: O(1) WAV seek-slicing, RMS silence segmentation, EBU R128 / ITU-R BS.1770-4 loudness normalization, batch presets (`whisper` / `broadcast` / `sample`), and dataset quality auditing (`clipping`, `True Peak`, `DC offset`, `silence`, `LUFS`).
+- **Exact `float32` numerical parity**: `1.000000` Pearson correlation (`1.74e-07` max relative error) against `librosa.feature.melspectrogram` and `85.25 dB` SNR (`r = 1.000000`) against `librosa` resampling.
+- **All-in-one offline audio toolkit**: O(1) WAV seek-slicing, native multi-threaded `load_batch`, `mel_spectrogram`, RMS `split_silence`, EBU R128 / ITU-R BS.1770-4 loudness normalization, batch presets (`whisper` / `broadcast` / `sample`), and dataset quality auditing (`clipping`, `True Peak`, `DC offset`, `silence`, `LUFS`).
 - **Battle-tested**: differentially tested against `SoX 14.4.2` across 1,085 cases ([`ORACLE_REPORT.md`](ORACLE_REPORT.md)) with Kani header proofs ([`KANI_REPORT.md`](KANI_REPORT.md)) and malformed-input regressions (`corpus/cve/`).
 
 ## Benchmarks (Python / AI Workload)
@@ -19,14 +19,16 @@ Environment: Python 3.12.10, Windows 11 (x64), `numpy 2.5.5`, `soundfile 0.14.0`
 
 | Task | `unsetsox` (time / Python mem) | `soundfile` | `librosa` | vs `librosa` |
 | --- | ---: | ---: | ---: | ---: |
-| Full load (30s 48k stereo -> `f32`) | **7.1 ms / 11.0 MiB** | 10.7 ms / 11.0 MiB | 10.2 ms / 11.0 MiB | **1.45x faster** (`1.51x` vs `soundfile`) |
-| Whisper prep (30s 48k stereo -> 16k mono) | **12.5 ms / 1.8 MiB** | — | 35.2 ms / 22.1 MiB | **2.82x faster, 12.3x less mem** |
-| Slice 5s @ 150s (55 MiB WAV -> 16k mono) | **2.3 ms / 0.3 MiB** | 2.0 ms* / 1.8 MiB | 6.3 ms / 3.8 MiB | **2.77x faster, 12.7x less mem** |
-| Silence split (30s -> segments + audio) | **12.3 ms / 9.3 MiB** | — | 37.9 ms / 33.0 MiB | **3.08x faster, 3.5x less mem** |
-| Batch Whisper prep (16 x 30s -> 16k mono) | **52.4 ms / 29.3 MiB** | — | 533.5 ms / 49.6 MiB | **10.17x faster, 1.7x less mem** |
+| Full load (30s 48k stereo -> `f32`) | **9.5 ms / 11.0 MiB** | 11.4 ms / 11.0 MiB | 10.8 ms / 11.0 MiB | **1.14x faster** (`1.20x` vs `soundfile`) |
+| Whisper prep (30s 48k stereo -> 16k mono) | **15.1 ms / 1.8 MiB** | — | 32.9 ms / 22.1 MiB | **2.17x faster, 12.3x less mem** |
+| Slice 5s @ 150s (55 MiB WAV -> 16k mono) | **1.7 ms / 0.3 MiB** | 2.5 ms* / 1.8 MiB | 7.7 ms / 3.8 MiB | **4.43x faster, 12.7x less mem** |
+| Silence split (30s -> segments + audio) | **13.3 ms / 9.3 MiB** | — | 35.6 ms / 33.0 MiB | **2.67x faster, 3.5x less mem** |
+| Batch Whisper prep (16 x 30s -> 16k mono) | **43.4 ms / 29.3 MiB** | — | 581.0 ms / 49.6 MiB | **13.38x faster, 1.7x less mem** |
+| E2E Whisper Log-Mel (30s WAV -> `[80, 3001]`) | **16.8 ms / 0.9 MiB** | — | 57.7 ms / 22.1 MiB | **3.43x faster, 24.5x less mem** |
+| Mel spectrogram array (30s 16k -> `[80, 3001]`) | **4.4 ms / 1.8 MiB** | — | 9.4 ms / 6.9 MiB | **2.14x faster, 3.8x less mem** |
 
 *\*`soundfile` slice does not resample or downmix.*
-**Resample fidelity vs `librosa` (`soxr_hq`)**: SNR = `85.25 dB`, Pearson `r = 1.000000`.
+**Fidelity vs `librosa`**: Resample SNR = `85.25 dB` (`r = 1.000000`) | Mel Spectrogram `r = 1.000000` (max rel err `1.74e-07`).
 
 Run it yourself:
 
@@ -55,15 +57,20 @@ Prebuilt standalone binaries (`unsetsox`, `unsetsoxi`) and `SHA256SUMS.txt` are 
 ```python
 import unsetsox
 
-# 1. Zero-temp-file NumPy / PyTorch AI loader (O(1) WAV seek + GIL released)
+# 1. End-to-end File -> Whisper Log-Mel Spectrogram in one GIL-released Rust call
+mel = unsetsox.mel_spectrogram(
+    "speech.wav", sr=16000, n_fft=400, hop_length=160, n_mels=80, log_mel=True, top_db=80.0
+)  # shape: (80, n_frames), dtype: float32
+
+# 2. Zero-temp-file NumPy / PyTorch AI loader (O(1) WAV seek + GIL released)
 y, sr = unsetsox.load("long.wav", sr=16000, mono=True, offset=150.0, duration=5.0)
 y_clean, sr = unsetsox.process_array(y, sr, effects=["highpass 80", "loudnorm -14 -1"])
 unsetsox.save("clean.flac", y_clean, sr)  # accepts NumPy ndarray or PyTorch Tensor
 
-# 2. Native Rust multi-threaded batch loader (10x faster than sequential librosa)
+# 3. Native Rust multi-threaded batch loader (13x faster than sequential librosa)
 batch = unsetsox.load_batch(["a.wav", "b.m4a", "c.mp3"], sr=16000, mono=True)
 
-# 3. Automatic RMS silence segmentation (timestamps + optional arrays / exported files)
+# 4. Automatic RMS silence segmentation (timestamps + optional arrays / exported files)
 segments = unsetsox.split_silence(
     "podcast.wav",
     threshold_db=-40.0,
@@ -73,15 +80,13 @@ segments = unsetsox.split_silence(
     out_dir="./chunks",
 )
 
-# 4. Dataset / mastering audio quality audit (clipping, True Peak, DC offset, silence, LUFS)
+# 5. Dataset / mastering audio quality audit (clipping, True Peak, DC offset, silence, LUFS)
 report = unsetsox.audit("clean.flac")
 if not report["passed"]:
     print("Issues:", report["issues"])
-
-# Also works directly on in-memory NumPy arrays / PyTorch Tensors
 arr_report = unsetsox.audit_array(y_clean, sr)
 
-# 5. File & in-memory bytes conversion / loudness normalization
+# 6. File & in-memory bytes conversion / loudness normalization
 meta = unsetsox.info("in.wav")
 unsetsox.convert("in.wav", "out.flac", effects=["rate 48000", "gain -3"])
 unsetsox.loudnorm("in.wav", "out.wav", target_lufs=-14.0, max_tp_dbtp=-1.0)
@@ -121,7 +126,7 @@ unsetsox -t wav - -t wav - gain -3 < in.wav > out.wav
   - Read / Write: `WAV` / `RF64` (8/16/24/32-bit PCM, 32/64-bit float), `FLAC`, `AIFF`, `RAW`
   - Decode only: `MP3`, `OGG` (Vorbis), `M4A` / `MP4` (AAC & ALAC)
 - **Effects**: `trim`, `pad`, `channels`, `remix`, `gain`, `vol`, `norm`, `loudnorm` (EBU R128 / ITU-R BS.1770-4), `fade`, `highpass`, `lowpass`, `equalizer`, `silence`, `rate`, `speed`, `tempo`, `pitch`, `reverse`, `dither`, `dcshift`, `compand`, `spectrogram`, `stats`
-- **AI & Batch Extras**: O(1) WAV slicing, native multi-threaded `load_batch`, RMS `split_silence`, `audit` / `audit_array`, `--json` metadata, multi-threaded `--batch` with `--preset whisper|broadcast|sample` and `--skip-existing`, in-memory pipes, and zero-temp-file Python NumPy/PyTorch API.
+- **AI & Batch Extras**: `mel_spectrogram` / `mel_spectrogram_array` (Whisper & librosa compatible), O(1) WAV slicing, native multi-threaded `load_batch`, RMS `split_silence`, `audit` / `audit_array`, `--json` metadata, multi-threaded `--batch` with `--preset whisper|broadcast|sample` and `--skip-existing`, in-memory pipes, and zero-temp-file Python NumPy/PyTorch API.
 
 ## Scope & non-goals
 
@@ -129,15 +134,15 @@ unsetsox -t wav - -t wav - gain -3 < in.wav > out.wav
 
 - No live audio device playback or recording (`play` / `rec`)
 - No MP3/OGG/Opus/AAC encoding (decode-only for MP3, OGG, and M4A/MP4 AAC & ALAC)
-- No GPU/CUDA audio transforms or neural-network feature extractors (use PyTorch/torchaudio on GPU once `unsetsox` loads and preprocesses the audio)
+- No GPU/CUDA neural models (use PyTorch/torchaudio on GPU once `unsetsox` loads and extracts Mel features on CPU)
 
-It is a focused, solo MIT project built to make offline audio loading, preprocessing, auditing, and DSP fast, memory-safe, and effortless to ship in Python and Rust.
+It is a focused, solo MIT project built to make offline audio loading, Mel feature extraction, preprocessing, auditing, and DSP fast, memory-safe, and effortless to ship in Python and Rust.
 
 ## Testing & safety
 
 - Differentially tested against `SoX 14.4.2` across 1,085 test cases ([`ORACLE_REPORT.md`](ORACLE_REPORT.md)).
 - Header parsers and core format math checked with Kani ([`KANI_REPORT.md`](KANI_REPORT.md)), plus malformed-input regression tests (`corpus/cve/`).
-- CLI / mastering DSP runs internally in `f64` and quantizes only at codec boundaries; Python `float32` WAV loading uses a dedicated SIMD-friendly `f32` fast path for AI preprocessing.
+- CLI / mastering DSP runs internally in `f64` and quantizes only at codec boundaries; Python `float32` WAV loading & Mel spectrogram extraction use dedicated SIMD-friendly `f32` fast paths for AI preprocessing.
 
 ## License
 

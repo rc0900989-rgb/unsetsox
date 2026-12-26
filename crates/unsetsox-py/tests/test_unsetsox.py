@@ -282,3 +282,21 @@ def test_audit_file_and_array(tmp_path: Path) -> None:
 
     rep_sil = unsetsox.audit_array(silent, sr)
     assert "silent" in rep_sil["issues"]
+
+
+def test_mel_spectrogram_file_and_array(tmp_path: Path) -> None:
+    np = pytest.importorskip("numpy")
+
+    sr = 16000
+    t = np.arange(sr, dtype=np.float32) / sr
+    tone = (0.5 * np.sin(2.0 * np.pi * 1000.0 * t)).astype(np.float32)
+    wav_path = tmp_path / "tone_1k.wav"
+    unsetsox.save(str(wav_path), tone, sr, bits_per_sample=24)
+
+    mel_file = unsetsox.mel_spectrogram(str(wav_path), sr=16000, n_fft=400, hop_length=160, n_mels=80, log_mel=True, top_db=80.0)
+    assert mel_file.dtype == np.float32
+    assert mel_file.shape == (80, 101)
+
+    mel_arr = unsetsox.mel_spectrogram_array(tone, sr, n_fft=400, hop_length=160, n_mels=80, log_mel=True, top_db=80.0)
+    assert mel_arr.shape == (80, 101)
+    assert np.allclose(mel_file, mel_arr, atol=1e-2)

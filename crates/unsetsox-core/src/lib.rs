@@ -23,6 +23,7 @@ pub mod error;
 pub mod flac;
 pub mod format;
 pub mod loudnorm;
+pub mod mel;
 pub mod mp3_ogg;
 pub mod pipeline;
 pub mod pro_effects;
@@ -46,6 +47,7 @@ pub use effect::{build_effect, Effect, EffectChain};
 pub use error::{CoreError, Result};
 pub use format::{AudioFormat, AudioMetadata, Encoding, Endianness, FileFormat, FileFormatOptions};
 pub use loudnorm::{measure_loudness, LoudnessReport, LoudnormEffect};
+pub use mel::{mel_spectrogram_f32, MelConfig, MelSpectrogram};
 pub use pipeline::AudioBuffer;
 pub use pro_effects::{CompandEffect, DcshiftEffect, DitherEffect};
 pub use segment::{
